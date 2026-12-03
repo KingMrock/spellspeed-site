@@ -23,15 +23,25 @@
     };
     wrapped.dbliteFocusBlock = true; wrapped.dbliteOriginal = original; proto.focus = wrapped;
   }
-  const sounds = window.DBLiteSounds?.create(() => ({ ...config, sounds: config.sounds && config.refinedSounds }));
-  let speedOwner = null, oldSpeed = null, speedApplied = false;
-  const motionSpeed = 1.6, motionHooks = new Map();
+  // Spellspeed's packs (Expressive, Mellow) take the place of the refined set while on; a look may ask for one.
+  const sounds = window.DBLiteSounds?.create(() => { const look = window.DBLiteLooks?.sounds?.(), own = config.sounds && (['expressive', 'mellow'].includes(look) ? look : config.ownSounds && (config.ownMellow ? 'mellow' : 'expressive')); return { ...config, sounds: config.sounds && (own || config.refinedSounds), master: config.sounds, own }; });
+  let speedOwner = null, oldSpeed = null, speedApplied = false, speedValue = null;
+  // Steady card moves (user, 2026-11-23): DuelingBook's own durations with soft starts and stops; only a trip that would
+  // pass the speed cap (stage px per second at its peak) takes longer. It replaces Lively's 1.6× clock while on.
+  const motionSpeed = 1.6, steadyPeak = 1200, steadyEdge = .2, motionHooks = new Map();
   let summonContext = null;
   const moveSummonEffects = new Set();
   let chanceView = null;
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const smoothEase = progress => (1 - Math.cos(Math.PI * progress)) / 2;
   const stillEase = progress => progress < 1 ? 0 : 1;
+  // Speeds up over the first fifth, steady in the middle, slows over the last fifth: a peak 1.25× the average speed.
+  const steadyEase = progress => {
+    const peak = 1 / (1 - steadyEdge);
+    if (progress < steadyEdge) return peak * progress * progress / (2 * steadyEdge);
+    if (progress > 1 - steadyEdge) return 1 - peak * (1 - progress) ** 2 / (2 * steadyEdge);
+    return peak * (progress - steadyEdge / 2);
+  };
   let gesture = null, pendingAttach = null, attachTimer = null, suppressClickUntil = 0;
   let cardLink = null, previewHook = null, animationStyle = null, statusTimer;
   const wrappers = new Map();
@@ -54,42 +64,79 @@
   let rpsAttempt = null;
   let rpsReceiptHook = null, introSkipped = false;
   const startupHooks = new Map(), failedImages = new WeakMap();
-  let volumeControl, volumeSlider, volumeDragging = false, volumePosted = -Infinity;
+  let volumeControl, volumeSlider, volumeDragging = false, volumePosted = -Infinity, volumeOpen = false, volumeClose = null, volumeMute = null;
   // CSS pixels already account for browser zoom. Keep the native stage and
   // contentScale in agreement; all docking coordinates remain stage-local.
   const { layoutPlan, clampFloating } = rules;
   let layoutFrame = null, clampFrame = null, layoutStyle, layoutSignature = '', layoutWasActive = false;
+  // Phone duels (user, 2026-11-23): DuelingBook centres your hand cards on handY 603, so their faces reach stage 676,
+  // past the 640 stage; on a wide-short phone screen the lower fifth of each card was below the window. The hand is
+  // drawn this many stage px higher (CSS translate on the cards, DuelingBook's positions unchanged), just enough to
+  // show the whole card.
+  let handLift = 0, liftObserved = null, liftObserver = null;
+  const HAND_FACE_BELOW = 73, liftedHand = new Set();
   const clampedStyles = new Map();
   const layoutHooks = new Map();
+  function flushLayout() {
+    if (layoutFrame === null) return;
+    cancelAnimationFrame(layoutFrame); layoutFrame = null;
+    if (window.document && !document.hidden) adaptiveLayout(true);
+  }
   function scheduleLayout() {
-    if (window.DBETTERRebuilding) return;
+    if (window.DBETTERRebuilding || document.hidden) return;
     if (layoutFrame !== null) return;
-    layoutFrame = requestAnimationFrame(() => { layoutFrame = null; if (window.document) adaptiveLayout(true); });
+    layoutFrame = requestAnimationFrame(flushLayout);
+    workbench?.queueLayout();
   }
   function adaptiveLayout(force = false) {
     if (window.DBETTERRebuilding) return;
     for (const name of ['resizeE', 'mainResizeE', 'resizeComponents', 'requestResize', 'goto']) {
       const original = window[name];
       if (typeof original !== 'function' || rules.hasHook(original, layoutHooks.get(name))) continue;
-      const hook = function (...args) { if (window.DBETTERRebuilding) return original.apply(this, args); const result = original.apply(this, args); scheduleLayout(); return result; };
-      rules.markHook(hook, original); layoutHooks.set(name, hook); window[name] = hook;
+      const hook = function (...args) {
+        if (window.DBETTERRebuilding) return original.apply(this, args);
+        const result = original.apply(this, args);
+        scheduleLayout();
+        if (name === 'goto') {
+          syncRps();
+          queueScreenPresentation();
+          workbench?.queueUpdate?.();
+        }
+        return result;
+      };
+      rules.markHook(hook, original); layoutHooks.set(name, hook); Reflect.set(window, name, hook);
     }
     const stage = document.getElementById('content');
-    if (!config.adaptiveLayout || !stage) {
+    if (!config.adaptiveLayout && !window.DBLiteAppInset?.() || !stage) {
       if (layoutStyle) layoutStyle.textContent = '';
       for (const [node, styles] of clampedStyles) if (node.isConnected) Object.assign(node.style, styles);
       clampedStyles.clear();
       document.documentElement.classList.toggle('dblite-adaptive', false);
-      window.DBLiteLayout = null;
+      window.DBLiteLayout = null; handLift = 0; syncHandLift();
       if (layoutWasActive) { layoutWasActive = false; layoutSignature = ''; window.resizeE?.(); }
       return;
     }
-    const duel = /^duel/.test(window.currentLabel || ''), signature = [innerWidth, innerHeight, window.currentLabel, config.adaptiveDock, config.adaptiveConstructor, config.hideZoomNotice, config.boardSize, window.zooming, document.documentElement.classList.contains('dbetter-phone')].join(':');
+    const duel = /^duel/.test(window.currentLabel || ''), signature = [innerWidth, innerHeight, window.currentLabel, config.adaptiveDock, config.adaptiveConstructor, config.hideZoomNotice, config.boardSize, window.zooming, document.documentElement.classList.contains('dbetter-phone'), window.DBLiteAppInset?.() || 0, window.DBLiteAppRight?.() || 0].join(':');
     if (!force && signature === layoutSignature) return;
     layoutSignature = signature; layoutWasActive = true;
     // Phones: keep the stage clear of rounded screen corners and camera cut-outs.
     const inset = phoneInset();
-    const plan = layoutPlan(innerWidth - inset.left - inset.right, innerHeight - inset.top - inset.bottom, config.adaptiveDock, duel, config.boardSize), { scale, band, wide } = plan;
+    inset.top += window.DBLiteAppInset?.() || 0; // Spellspeed's own bar (app.js): never in a duel
+    inset.right += window.DBLiteAppRight?.() || 0;
+    const fitWidth = innerWidth - inset.left - inset.right, fitHeight = innerHeight - inset.top - inset.bottom;
+    let plan = layoutPlan(fitWidth, fitHeight, config.adaptiveDock, duel, config.boardSize);
+    // Phone duels (user, 2026-11-23, "middle, half half"): of what your hand cards' faces reach past the window bottom,
+    // half is taken by a slightly smaller board and half by the hand lift below. The stage is centred, so its visible
+    // bottom is 320 + fitHeight / (2 * scale) stage px.
+    const handY = Number(window.player1?.handY) || 603, handBottom = handY + HAND_FACE_BELOW + 3;
+    if (duel && document.documentElement.classList.contains('dbetter-phone') && !window.zooming && (!plan.band || plan.wide)) {
+      const reach = 320 + fitHeight / (2 * plan.scale), over = handBottom - reach;
+      if (over > 0) {
+        const smaller = fitHeight / (2 * (reach + over / 2 - 320));
+        plan = layoutPlan(fitWidth, fitHeight, config.adaptiveDock, duel, (config.boardSize ?? 100) * smaller / plan.scale);
+      }
+    }
+    const { scale, band, wide } = plan;
     const x = plan.x + inset.left, y = plan.y + inset.top;
     if (band) { band.left += inset.left; band.top += inset.top; }
     // The wider constructor search extends right of the stage by about x; centre both.
@@ -100,9 +147,10 @@
     // and the board moves right by the space saved, leaving a wider left margin for the corner
     // buttons and Find a card.
     const phoneDuel = duel && document.documentElement.classList.contains('dbetter-phone');
-    const stageX = wideSearch ? (phoneSearch ? inset.left : x / 2) : phoneDuel ? Math.max(x, innerWidth - inset.right - (1024 + PHONE_PROFILE_SPARE) * scale) : x;
+    const appSearch = wideSearch && !phoneSearch && (window.DBLiteAppInset?.() || 0) > 0; // Spellspeed's own screens: the stage at the left, the search takes the rest
+    const stageX = wideSearch ? (phoneSearch ? inset.left : appSearch ? Math.min(12, x) : x / 2) : phoneDuel ? Math.max(x, innerWidth - inset.right - (1024 + PHONE_PROFILE_SPARE) * scale) : x;
     window.contentScale = scale; window.marginLeft = stageX; window.marginTop = y;
-    window.DBLiteLayout = { ...plan, constructorWidth: config.adaptiveConstructor ? 216 + Math.max(0, (innerWidth - inset.left - inset.right - 1024 * scale) / ((phoneSearch ? 1 : 2) * scale)) - (phoneSearch ? 8 : 0) : 216, x, y };
+    window.DBLiteLayout = { ...plan, constructorWidth: config.adaptiveConstructor ? 216 + Math.max(0, (innerWidth - inset.left - inset.right - 1024 * scale) / ((phoneSearch || appSearch ? 1 : 2) * scale)) - (phoneSearch ? 8 : appSearch ? 24 / scale : 0) : 216, x, y };
     if (!layoutStyle) { layoutStyle = document.createElement('style'); document.head.append(layoutStyle); }
     let css = `html.dblite-adaptive,html.dblite-adaptive body{overflow:hidden!important}html.dblite-adaptive #content{position:absolute!important;overflow:visible!important;margin:0!important;transform-origin:0 0!important;left:${window.zooming ? stageX / scale : stageX}px!important;top:${window.zooming ? y / scale : y}px!important;transform:${window.zooming ? 'none' : `scale(${scale})`}!important;zoom:${window.zooming ? scale : 1}!important;transition:none!important}`;
     if (config.hideZoomNotice) css += '.notification:has(.zoom){display:none!important}';
@@ -118,8 +166,12 @@
       const box = (selector, l, t, w, h) => `html.dblite-adaptive #duel ${selector}{left:${l}px!important;top:${t}px!important;width:${w}px!important;max-width:${w}px!important;height:${h}px!important;max-height:${h}px!important;translate:none!important;box-sizing:border-box!important}`;
       const col = wide ? bw : bw / 3, chatX = wide ? bx : bx + col * 2, chatY = wide ? by + bh * .57 : by;
       const chatH = wide ? bh * .43 : bh;
-      css += box('>.cout_txt', chatX, chatY, col - 6, Math.max(30, chatH - 30));
+      // 13 px under the chat output for the "X is typing…" line (placeTyping).
+      css += box('>.cout_txt', chatX, chatY, col - 6, Math.max(30, chatH - 43));
       css += box(':is(.cin_txt,.cin_txt+.textinput)', chatX, chatY + chatH - 26, col - 6, 22);
+      // The chat's refresh button goes with the box (anchor audit 2026-11-11: it stayed in the old column and showed on
+      // hover over the profiles). DuelingBook shows it on hover, 17 px left of the box's right edge and 2 px down.
+      css += `html.dblite-adaptive #duel>.refresh_btn{left:${chatX + col - 6 - 17}px!important;top:${chatY + 2}px!important}`;
       css += box('.dblite-action-history[data-player="2"]', wide ? bx + bw * .48 : bx + col, by, wide ? bw * .52 : col - 6, (wide ? bh * .56 : bh) / 2 - 3);
       css += box('.dblite-action-history[data-player="1"]', wide ? bx + bw * .48 : bx + col, by + (wide ? bh * .56 : bh) / 2, wide ? bw * .52 : col - 6, (wide ? bh * .56 : bh) / 2 - 3);
       const previewWidth = wide ? bw * .46 : col - 6, previewHeight = wide ? bh * .31 : bh * .65;
@@ -128,14 +180,19 @@
       css += `html.dblite-adaptive #chats>#duel_log{left:${chatX}px!important;top:${chatY}px!important;width:${col - 6}px!important;height:${chatH}px!important;max-width:${col - 6}px!important;max-height:${chatH}px!important}`;
       css += box('#preview_txt', bx, by + (wide ? bh * .32 : bh * .67), wide ? bw * .46 : col - 6, wide ? bh * .23 : bh * .32);
     }
+    const visibleBottom = (innerHeight - inset.bottom - y) / scale;
+    handLift = phoneDuel && !window.zooming ? Math.max(0, Math.ceil(handBottom - visibleBottom)) : 0;
+    css += `html.dblite-adaptive{--dblite-hand-lift:${handLift}px}`;
     layoutStyle.textContent = css;
+    syncHandLift();
     requestAnimationFrame(volumeUI);
     document.documentElement.classList.toggle('dblite-adaptive', true);
     if (scrollX || scrollY) scrollTo(0, 0);
     window.DBETTERConstructor?.resize?.();
     duelTools?.placeChat();
-    clampControls();
+    clampControls(true);
   }
+  window.DBLiteAppLayout = scheduleLayout;
   let safeProbe = null;
   const PHONE_PROFILE_SPARE = 96; // stage px kept right of the board for the phone profile column (about 52 CSS px)
   function phoneInset() {
@@ -151,17 +208,26 @@
       // that starts on a hand card there could leave full screen instead.
       top: Math.max(app ? 2 : 8, px(style.paddingTop)), bottom: Math.max(app ? 4 : 28, px(style.paddingBottom)) };
   }
-  function clampControls() {
+  // The floating controls kept inside the window, known as they are added (the page is only searched for them again on a layout):
+  // in the Deck Constructor each hover added nodes, and a whole-page search for these ran each time (about 300 ms over 44 hovers).
+  const FLOATING = '#dblite-vfx-volume,#dblite-replay-rate,.dblite-fan,.dblite-menu,.dblite-panel,.dblite-view-settings,.dblite-card-search,.dblite-solo-settings,.dblite-deck-wheel';
+  const floating = new Set();
+  let floatingKnown = false;
+  function clampControls(full = false) {
     if (window.DBETTERRebuilding) return;
     if (!config.adaptiveLayout || !window.document) return;
+    if (full || !floatingKnown) { floatingKnown = true; floating.clear(); for (const node of document.querySelectorAll(FLOATING)) floating.add(node); }
+    for (const node of [...floating]) if (!node.isConnected) floating.delete(node);
     // Read all bounds before writing. Fixed overlays live outside #content.
-    const nodes = [...document.querySelectorAll('#dblite-vfx-volume,#dblite-replay-rate,.dblite-fan,.dblite-menu,.dblite-panel,.dblite-view-settings,.dblite-card-search,.dblite-solo-settings,.dblite-deck-wheel')].filter(node => visible(node) && !node.closest('#content'));
+    const nodes = [...floating].filter(node => node.matches(FLOATING) && visible(node) && !node.closest('#content'));
     const bounds = nodes.map(node => ({ node, rect: clampFloating(node.getBoundingClientRect()) }));
     for (const [node] of clampedStyles) if (!node.isConnected) clampedStyles.delete(node);
     for (const { node, rect } of bounds) {
       if (!clampedStyles.has(node)) clampedStyles.set(node, Object.fromEntries(['left','top','right','bottom','maxWidth','maxHeight','overflow','transform'].map(key => [key, node.style[key]])));
       if (node.classList.contains('dblite-batch-panel')) node.style.transform = 'none';
-      Object.assign(node.style, { left: rect.left + 'px', top: rect.top + 'px', right: 'auto', bottom: 'auto', maxWidth: node.classList.contains('dblite-fan') ? node.style.maxWidth : innerWidth - 16 + 'px', maxHeight: node.classList.contains('dblite-fan') ? node.style.maxHeight : innerHeight - 16 + 'px', overflow: node.classList.contains('dblite-fan') ? node.style.overflow : 'auto' });
+      // The card viewer's View size is CSS zoom, which also scales its own left/top: write them in its zoomed pixels.
+      const zoom = Number(node.style.zoom) || 1;
+      Object.assign(node.style, { left: rect.left / zoom + 'px', top: rect.top / zoom + 'px', right: 'auto', bottom: 'auto', maxWidth: node.classList.contains('dblite-fan') ? node.style.maxWidth : innerWidth - 16 + 'px', maxHeight: node.classList.contains('dblite-fan') ? node.style.maxHeight : innerHeight - 16 + 'px', overflow: node.classList.contains('dblite-fan') ? node.style.overflow : 'auto' });
     }
   }
   function scheduleClamp() {
@@ -180,7 +246,20 @@
     else if (scrollX && document.body && getComputedStyle(document.body).overflowX === 'hidden') scrollTo(0, scrollY);
   }, { passive: true });
   window.visualViewport?.addEventListener('resize', scheduleLayout);
-  const floatingObserver = new MutationObserver(records => { if (window.document && config.adaptiveLayout && records.some(r => [...r.addedNodes].some(n => n.nodeType === 1 && (n.matches('[class*="dblite-"],[id^="dblite-"]') || n.querySelector('[class*="dblite-"],[id^="dblite-"]'))))) scheduleClamp(); });
+  // Only a floating control added (or one inside a small added piece) asks for a clamp; anything else added (a card preview on
+  // hover, DuelingBook's own lists) costs a check of what was added, not a search of the page.
+  function floatingIn(node) {
+    if (node.nodeType !== 1) return false;
+    if (node.matches(FLOATING)) { floating.add(node); return true; }
+    if (!node.firstElementChild || node.childElementCount > 40) return false;
+    let found = false; for (const n of node.querySelectorAll(FLOATING)) { floating.add(n); found = true; }
+    return found;
+  }
+  const floatingObserver = new MutationObserver(records => {
+    if (!window.document || !config.adaptiveLayout) return;
+    let any = false; for (const r of records) for (const n of r.addedNodes) if (floatingIn(n)) any = true;
+    if (any) scheduleClamp();
+  });
   floatingObserver.observe(document.body, { childList: true, subtree: true });
   function scoutSpacing() {
     const scout = document.querySelector('replay-scout'), root = scout?.shadowRoot;
@@ -208,6 +287,8 @@
       volumeSlider.setAttribute('aria-label', 'VFX volume'); volumeControl.append(volumeSlider); document.body.append(volumeControl);
       const postVolume = () => { volumePosted = Date.now(); window.postMessage({ type: 'DBLITE_VOLUME', volume: config.vfxVolume }, location.origin); };
       volumeSlider.addEventListener('pointerdown', () => { volumeDragging = true; });
+      volumeControl.addEventListener('mouseenter', () => volumeHover(true)); volumeControl.addEventListener('mouseleave', () => volumeHover(false));
+      volumeControl.addEventListener('focusout', () => volumeHover(false));
       volumeSlider.addEventListener('change', () => { config.vfxVolume = Number(volumeSlider.value); postVolume(); volumeDragging = false; });
       volumeSlider.addEventListener('pointercancel', () => { volumeDragging = false; });
       document.addEventListener('pointerup', () => { volumeDragging = false; });
@@ -217,13 +298,43 @@
         if (Date.now() - volumePosted >= 250) postVolume();
       });
     }
-    const rect = mute.getBoundingClientRect(); volumeControl.hidden = false;
-    if (!volumeDragging) volumeSlider.value = String(config.vfxVolume); volumeSlider.title = 'VFX volume: ' + config.vfxVolume + '%';
-    let left = Math.max(8, Math.min(innerWidth - 132, rect.right + 8)), top = Math.max(8, Math.min(innerHeight - 32, rect.top + rect.height / 2 - 12));
-    // Clamping at the window edge can push the slider over the hand; go above the mute button then.
-    const overlaps = node => { const r = node.getBoundingClientRect(); return r.width && left < r.right && left + 124 > r.left && top < r.bottom && top + 24 > r.top; };
-    if ([...document.querySelectorAll('#duel .card.dblite-hand-card')].some(overlaps)) { left = Math.max(8, Math.min(innerWidth - 132, rect.right - 124)); top = Math.max(8, rect.top - 30); }
+    if (!volumeDragging && volumeSlider.value !== String(config.vfxVolume)) volumeSlider.value = String(config.vfxVolume);
+    if (volumeSlider.title !== 'VFX volume: ' + config.vfxVolume + '%') volumeSlider.title = 'VFX volume: ' + config.vfxVolume + '%';
+    // DuelingBook's duel layout (user, 2026-11-18): the slider sits on the board between the narrowed life point bar and
+    // the mute button, in stage units, so it scales with the board and no window shape moves it onto other controls.
+    // The mute button sits in the 1024×640 stage (#content, with #duel at its origin), so the slider joins it there.
+    const board = document.getElementById('duel'), host = mute.parentElement;
+    const onBoard = config.duelLayout === false && visible(board) && (host === board || (host?.id === 'content' && host.contains(board)));
+    volumeControl.classList.toggle('dblite-vfx-board', onBoard);
+    if (onBoard) {
+      if (volumeControl.parentElement !== host) host.append(volumeControl);
+      volumeControl.classList.remove('dblite-vfx-popover'); volumeControl.hidden = false;
+      Object.assign(volumeControl.style, { left: '', top: '' }); return;
+    }
+    if (volumeControl.parentElement !== document.body) document.body.append(volumeControl);
+    const rect = mute.getBoundingClientRect();
+    // Spellspeed's layout: always shown where it fits outside the board: right of the mute button, else under it. Otherwise
+    // (user, 2026-11-18: placed above the mute button, it covered the player's avatar when the window was near-square or
+    // a little wider) it is a popover over the mute button's top edge, open while the pointer is on the mute button or
+    // the slider, so no window shape leaves it on DuelingBook's controls.
+    if (volumeMute !== mute) {
+      volumeMute = mute;
+      mute.addEventListener('mouseenter', () => volumeHover(true)); mute.addEventListener('mouseleave', () => volumeHover(false));
+    }
+    const stage = visible(board) ? board.getBoundingClientRect() : null;
+    const clear = ([l, t]) => l >= 4 && t >= 4 && l + 124 <= innerWidth - 4 && t + 24 <= innerHeight - 4 &&
+      !(stage && l < stage.right && l + 124 > stage.left && t < stage.bottom && t + 24 > stage.top);
+    const spot = [[rect.right + 8, rect.top + rect.height / 2 - 12], [Math.max(4, Math.min(innerWidth - 132, rect.right - 124)), rect.bottom + 4]].find(clear);
+    volumeControl.classList.toggle('dblite-vfx-popover', !spot);
+    const [left, top] = spot || [Math.max(4, Math.min(innerWidth - 128, rect.right - 124)), Math.max(4, Math.min(innerHeight - 32, rect.top - 24))];
+    const away = !spot && !volumeOpen && !volumeDragging; if (volumeControl.hidden !== away) volumeControl.hidden = away;
     Object.assign(volumeControl.style, { left: left + 'px', top: top + 'px' });
+  }
+  function volumeHover(over) {
+    clearTimeout(volumeClose); volumeClose = null;
+    if (over) { if (!volumeOpen) { volumeOpen = true; volumeUI(); } return; }
+    // A short delay lets the pointer cross from the mute button to the slider.
+    volumeClose = setTimeout(() => { volumeClose = null; if (volumeControl?.matches(':hover,:focus-within')) return; volumeOpen = false; volumeUI(); }, 300);
   }
   function skipSiteIntro() {
     if (!config.skipIntro || introSkipped || typeof window.skipIntro !== 'function' ||
@@ -255,8 +366,180 @@
       clearTimeout(loginRetry.timer); loginRetry.timer = setTimeout(retryLogin, LOGIN_EVERY);
       showLoginRetry();
     };
-    rules.markHook(loginHook, original); window.errorE = loginHook;
+    rules.markHook(loginHook, original); Reflect.set(window, 'errorE', loginHook);
   }
+  // "Error 1006 / Lost Connection" (user, 2026-11-23: switching away from the Android app logged them off). A duel
+  // server connection that drops without a clean close went to DuelingBook's closedE: front page, Lost Connection.
+  // DuelingBook's own reconnectE (a new socket sending Reconnect with the login the page holds, which resumes the
+  // session) only ran from its onerror and heartbeat timeout paths, and the close event right after an error ended
+  // that reconnect at once. Now an unexpected close of the current connection reconnects the DuelingBook way; a close
+  // during a reconnect is left to the reconnect's own 20 s timer, which still ends on Lost connection if it fails.
+  let closeHook = null;
+  function hookSocketClose() {
+    const original = window.closedE;
+    if (typeof original !== 'function' || rules.hasHook(original, closeHook)) return;
+    closeHook = function (event, ...rest) {
+      try {
+        const socket = window.websocket, own = !event?.target || event.target === socket;
+        if (!window.DBETTERRebuilding && socket && own && window.reconnecting) return;
+        // An old socket's late close or error once a reconnect has opened the new one: DuelingBook's closedE would
+        // Close() the live connection and go to the front page (its client, closedE/reconnectE). Ignored (audit, 2026-11-28).
+        if (!window.DBETTERRebuilding && socket && !own && socket.readyState <= 1) return;
+        if (!window.DBETTERRebuilding && socket && own && window.connection_success && event?.code !== 1000 &&
+            typeof window.reconnectE === 'function') { window.reconnectE(event); return; }
+      } catch (error) { console.warn('Spellspeed reconnect:', error); }
+      return original.call(this, event, ...rest);
+    };
+    rules.markHook(closeHook, original); Reflect.set(window, 'closedE', closeHook);
+  }
+  // Spellspeed for Android keeps the app running while the duel server connection is open (MainActivity): tell it on
+  // every tick. The ticks are also its sign of life: if they stop (the page frozen), the app lets the connection go.
+  function reportConnection() {
+    const app = window.DBETTERApp;
+    if (!app || typeof app.connected !== 'function') return;
+    let open = false;
+    try { open = !!(window.connection_success && window.websocket && window.websocket.readyState <= 1); } catch {}
+    try { app.connected(open); } catch {}
+  }
+  // Chromium freezes a hidden page 60 s after it is hidden (lifecycle "freeze" event, seen in the app on the Xiaomi,
+  // 2026-11-23): no timers, so no heartbeats, and DuelingBook's server then gave up on the connection. While the app
+  // keeps the connection it calls this every 10 s; it reports to the app and sends DuelingBook's own heartbeat
+  // (sendHeartbeat, its heartbeat timer's callback) every 30 s while the page is hidden.
+  let pulseBeat = -Infinity;
+  if (window.DBETTERApp) window.DBLitePulse = () => {
+    reportConnection();
+    try {
+      if (!document.hidden || !window.connection_success || window.websocket?.readyState !== 1 || typeof window.sendHeartbeat !== 'function') return;
+      if (Date.now() - pulseBeat < 30000) return;
+      pulseBeat = Date.now(); window.sendHeartbeat();
+    } catch {}
+  };
+  // Stay connected in a hidden tab (player report, 2026-11-26: "whenever I'm not on the page for a little bit of time, it
+  // loses the connection"). DuelingBook's client sends a Heartbeat every 30 s (heartbeat_timer) and calls its reconnectE
+  // when no frame came back for 40 s (timeout_timer), both setInterval timers on the page. A hidden Chrome tab runs them
+  // at most once a minute after a few minutes (measured 2026-11-26, Chromium 158, DuelingBook's timer code against a
+  // local server: beats 30 s apart until 3 min hidden, then 60 s apart; a Worker's 30 s interval stayed on time
+  // throughout, and so did the beats it drove). While the tab is hidden, Spellspeed runs those two DuelingBook timers
+  // from a Worker's clock (a Worker's timers are not throttled): the same callbacks (sendHeartbeat, timeoutE) at the
+  // same intervals, DuelingBook's own interval stopped meanwhile, so nothing is sent beyond DuelingBook's own heartbeat.
+  // After keepAwakeMinutes hidden (default 30, 0 = off, at most 120) or when the tab is shown, the timers go back to
+  // DuelingBook: the heartbeat at its next due beat, so its 30 s rhythm keeps; the timeout at once, counting from then.
+  // The Android app keeps its own pulse (DBLitePulse above) and is left out. Seen live 2026-11-26 (SpellSpeed in the
+  // lobby, tab hidden 29.8 min): 61 beats 30.0 s apart, connected throughout, until DuelingBook's server sent its own
+  // "Timed out" (due to inactivity) 30.5 min after Connect; heartbeats do not count as activity there, and that page
+  // stays DuelingBook's dead end (Reconnect, watchDeadEnd).
+  const AWAKE_TICK = 1000, AWAKE_TIMERS = ['timeout_timer', 'heartbeat_timer'];
+  let awake = null, awakeSpent = false, awakeHiddenAt = 0;
+  // Notes when a DuelingBook Timer was started or last fired, and lets it be driven: while driven, its start only marks
+  // the time (no setInterval); the Worker clock calls its callback once millis have passed since the mark.
+  function hookAwakeTimer(timer) {
+    if (!timer || typeof timer.start !== 'function' || typeof timer.callback !== 'function' || !(timer.millis > 0)) return;
+    const hook = timer.dbliteAwake;
+    if (hook && timer.start === hook.start && timer.callback === hook.callback) return;
+    const start = hook && timer.start === hook.start ? hook.ownStart : timer.start;
+    const callback = hook && timer.callback === hook.callback ? hook.ownCallback : timer.callback;
+    const next = { ownStart: start, ownCallback: callback, driven: false,
+      start(...args) { timer.dbliteMark = Date.now(); if (next.resume) { clearTimeout(next.resume); next.resume = 0; } if (next.driven) { timer.reset(); timer.active = true; return; } return start.apply(this, args); },
+      callback(...args) { timer.dbliteMark = Date.now(); return callback.apply(this, args); } };
+    timer.dbliteAwake = next; timer.start = next.start; timer.callback = next.callback;
+    timer.dbliteMark ??= Date.now();
+  }
+  function awakeTimers() { return AWAKE_TIMERS.map(name => { try { return window[name]; } catch { return null; } }).filter(timer => timer?.dbliteAwake); }
+  function awakeConnected() { try { return window.connection_success === true && !!window.websocket; } catch { return false; } }
+  function awakeLimit() { const minutes = Number(config.keepAwakeMinutes); return Number.isFinite(minutes) ? minutes * 60000 : 0; }
+  function startAwake() {
+    if (awake || awakeSpent || !document.hidden || window.DBETTERApp || !awakeConnected() || awakeLimit() <= 0) return;
+    const timers = awakeTimers();
+    if (timers.length < AWAKE_TIMERS.length || typeof Worker !== 'function') return;
+    let worker, url;
+    try {
+      url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${AWAKE_TICK});`], { type: 'text/javascript' }));
+      worker = new Worker(url);
+    } catch { try { URL.revokeObjectURL(url); } catch {} return; }
+    awake = { worker, url, since: awakeHiddenAt || Date.now(), timers: new Set(timers) };
+    worker.onmessage = awakeTick; worker.onerror = () => stopAwake();
+    // Take each running timer over: its own interval stops, its time since the last mark carries on.
+    for (const timer of timers) { timer.dbliteAwake.driven = true; if (timer.active) clearInterval(timer.task); }
+  }
+  // Back to DuelingBook. A running timer goes on from its last mark: its next beat is sent by the page when it is due (a plain
+  // page timeout), and DuelingBook's own interval runs from that beat; the Worker is not kept for it (review #6).
+  function handBack(timer, wait = false) {
+    const hook = timer.dbliteAwake; awake?.timers.delete(timer);
+    if (!hook?.driven) return;
+    hook.driven = false;
+    if (!timer.active) return;
+    const mark = timer.dbliteMark, left = wait ? mark + timer.millis - Date.now() : 0;
+    if (!wait) { hook.ownStart.call(timer); timer.dbliteMark = mark; return; }
+    // Its beat, then DuelingBook's own interval from it; a beat already due (the Worker had not sent it yet) goes at once.
+    const beat = () => {
+      hook.resume = 0;
+      if (!timer.active || hook.driven) return;
+      try { hook.ownCallback.call(timer); } catch (error) { console.warn('Spellspeed keep awake:', error); }
+      if (timer.active && !hook.driven && !hook.resume) { hook.ownStart.call(timer); timer.dbliteMark = Date.now(); }
+    };
+    if (left <= 0) beat(); else hook.resume = setTimeout(beat, left);
+  }
+  function stopAwake(wait = false) {
+    if (!awake) return;
+    const { worker, url, timers } = awake; awake = null;
+    try { worker.onmessage = null; worker.terminate(); } catch {} try { URL.revokeObjectURL(url); } catch {}
+    for (const timer of timers) handBack(timer, wait);
+  }
+  // Shown again, the limit reached, or the connection gone: back to DuelingBook at once, the Worker ended. The timeout goes
+  // back as it is; on a connection still open, the heartbeat's next beat comes when it is due, then DuelingBook's own
+  // interval runs from that beat.
+  function releaseAwake() {
+    if (!awake) return;
+    const timeout = (() => { try { return window.timeout_timer; } catch { return null; } })();
+    if (timeout && awake.timers.has(timeout)) handBack(timeout);
+    stopAwake(awakeConnected());
+  }
+  function awakeTick() {
+    if (!awake) return;
+    const now = Date.now();
+    if (!document.hidden || !awakeConnected()) return releaseAwake();
+    if (now - awake.since >= awakeLimit()) { awakeSpent = true; return releaseAwake(); }
+    // In DuelingBook's order of need: the timeout first, so a beat sent in this tick never reads as a missed answer.
+    for (const name of AWAKE_TIMERS) {
+      let timer; try { timer = window[name]; } catch { continue; }
+      if (!awake || !awake.timers.has(timer)) continue;
+      if (!timer.active) continue;
+      const due = timer.dbliteMark + timer.millis;
+      if (now < due) continue;
+      // Counted from when it was due, like setInterval, so the 1 s clock does not stretch the 30 s rhythm (seen in the
+      // local run: +0.5 s a beat); a clock late by more than two ticks (a stalled Worker) counts from now and skips the beats
+      // it missed, so two never go out a second apart (review #5). A callback that restarts the timer marks it again.
+      timer.dbliteMark = now - due <= 2 * AWAKE_TICK ? due : now;
+      try { timer.dbliteAwake.ownCallback.call(timer); } catch (error) { console.warn('Spellspeed keep awake:', error); }
+    }
+  }
+  function keepAwake() {
+    for (const name of AWAKE_TIMERS) { try { hookAwakeTimer(window[name]); } catch {} }
+    if (document.hidden) startAwake();
+  }
+  // Dropped while hidden anyway (past the limit, or a frozen tab): DuelingBook's server ends a connection that sent
+  // nothing for more than 33–57 s with "Lost connection", in a sweep once a minute (measured 2026-11-26, SpellSpeed in
+  // the lobby: a hidden tab without this sent its beats 30 s apart for 3 minutes, then the next one was not out 57 s
+  // later and the sweep dropped it, 3 min 48 s after hiding), and DuelingBook goes to the front page with "Lost
+  // Connection!". The session is
+  // gone there, so its Reconnect cannot resume it; shown again, Spellspeed closes that message and presses DUEL once, the
+  // way Reconnect on a dead end does (resumeReconnect, within a minute, once the account shows).
+  let awakeWasConnected = false;
+  function reconnectShown() {
+    const was = awakeWasConnected; awakeWasConnected = false;
+    if (!was || awakeLimit() <= 0 || window.DBETTERApp || window.currentLabel !== 'front_page' || typeof window.performStart !== 'function') return;
+    const box = document.getElementById('msg'), body = box?.querySelector('.body_txt')?.textContent.trim() || '';
+    if (box && visible(box) && /^Lost connection!?$/i.test(body)) box.querySelector('.ok_btn')?.click();
+    try { sessionStorage.setItem(RECONNECT_KEY, String(Date.now())); } catch {}
+    resumeReconnect();
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      awakeHiddenAt = Date.now(); awakeSpent = false;
+      awakeWasConnected = awakeConnected() && window.websocket?.readyState === 1 && !['front_page', 'connecting'].includes(window.currentLabel);
+      keepAwake();
+    } else { awakeHiddenAt = 0; awakeSpent = false; releaseAwake(); reconnectShown(); }
+  });
   function retryLogin() {
     if (!loginRetry) return;
     clearTimeout(loginRetry.timer); loginRetry.timer = null;
@@ -269,10 +552,19 @@
   // only resumes a connection this page already had, so it cannot end the old one from the front page). Read only when
   // Close it and connect is pressed, kept in this call, sent only to DuelingBook's duel server (wss:// on
   // duelingbook.com); never stored or logged. Any other HOSTNAME: nothing is sent, the normal retry runs.
+  // The hosts to try, in order: the one the page's last connection really used, HOSTNAME, then DuelingBook's other duel
+  // host. DuelingBook falls back from duel.duelingbook.com to www.duelingbook.com:8443 when the first fails, and
+  // HOSTNAME can name the failing one again (2026-11-23, Xiaomi app: duel.duelingbook.com always failed there, the page
+  // ran on www, and Close it and connect errored out on HOSTNAME without reaching the server).
+  const DUEL_HOSTS = ['wss://duel.duelingbook.com:8443/', 'wss://www.duelingbook.com:8443/'];
   const duelLogin = () => {
     try {
-      const host = typeof HOSTNAME === 'string' && rules.duelServer(HOSTNAME);
-      return host && typeof username === 'string' && typeof password === 'string' && username && password ? { host, username, password } : null;
+      let used = null; try { used = window.websocket?.url; } catch {}
+      const hosts = [...new Set([used, typeof HOSTNAME === 'string' ? HOSTNAME : null, ...DUEL_HOSTS]
+        .map(host => host && rules.duelServer(host)).filter(Boolean))];
+      // A HOSTNAME that is not DuelingBook's duel server: nothing is sent.
+      if (typeof HOSTNAME !== 'string' || !rules.duelServer(HOSTNAME)) return null;
+      return typeof username === 'string' && typeof password === 'string' && username && password ? { hosts, username, password } : null;
     } catch { return null; }
   };
   function closeOldConnection() {
@@ -280,10 +572,10 @@
     if (!job || job.state === 'closing') return;
     if (!login || typeof WebSocket !== 'function') { retryLogin(); return; }
     clearTimeout(job.timer); job.timer = null; job.state = 'closing'; showLoginRetry();
-    let socket, done = false, guard;
+    let socket, done = false, guard, index = 0;
+    const drop = () => { try { socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null; socket.close(1000); } catch {} };
     const finish = () => {
-      if (done) return; done = true; clearTimeout(guard); job.cancel = null;
-      try { socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null; socket.close(1000); } catch {}
+      if (done) return; done = true; clearTimeout(guard); job.cancel = null; drop();
       // The server has let go of the old connection: connect as usual.
       if (loginRetry === job) setTimeout(retryLogin, 500);
     };
@@ -291,10 +583,18 @@
     // Reconnect still went out and could end the session on the player's other device).
     job.cancel = finish;
     guard = setTimeout(finish, 8000);
-    try { socket = new WebSocket(login.host); } catch { finish(); return; }
-    socket.onopen = () => { if (loginRetry === job && !done) socket.send(JSON.stringify({ action: 'Reconnect', username: login.username, password: login.password })); else finish(); };
-    socket.onmessage = event => { let data; try { data = JSON.parse(event.data); } catch { return; } if (data?.action) finish(); };
-    socket.onerror = socket.onclose = finish;
+    const open = () => {
+      let opened = false;
+      try { socket = new WebSocket(login.hosts[index]); } catch { next(); return; }
+      socket.onopen = () => { opened = true; if (loginRetry === job && !done) socket.send(JSON.stringify({ action: 'Reconnect', username: login.username, password: login.password })); else finish(); };
+      // "Not online": this host found no connection of the account to end, so the next host is tried (2026-11-29: www answered "Not
+      // online" while Connect kept getting "Already logged in"; stopping at that answer left the player refused).
+      socket.onmessage = event => { let data; try { data = JSON.parse(event.data); } catch { return; } if (data?.action === 'Not online') next(); else if (data?.action) finish(); };
+      // A host that cannot be reached: the next one; a closed connection after it opened: done.
+      socket.onerror = socket.onclose = () => { if (opened) finish(); else next(); };
+    };
+    const next = () => { if (done) return; drop(); index++; if (index < login.hosts.length && loginRetry === job) open(); else finish(); };
+    open();
   }
   function stopLoginRetry() {
     if (!loginRetry) return;
@@ -362,7 +662,7 @@
   // once the pointer is more than MENU_SLACK px outside both the card and the menu, so the way into the menu stays open.
   // Live, the cards sit in the scroll pane's .os_viewport inside .content (2026-10-29: a parent check never matched).
   const MENU_SLACK = 6;
-  document.addEventListener('mousemove', event => {
+  document.addEventListener('mousemove', event => { if (rules.skipInput(event)) return;
     const card = window.menu_card?.[0], menu = window.menu?.[0];
     if (!card || !menu?.isConnected || !document.querySelector('#view > .content')?.contains(card) || typeof window.removeCardMenu !== 'function') return;
     const near = node => { const r = node.getBoundingClientRect(); return event.clientX >= r.left - MENU_SLACK && event.clientX <= r.right + MENU_SLACK && event.clientY >= r.top - MENU_SLACK && event.clientY <= r.bottom + MENU_SLACK; };
@@ -377,6 +677,31 @@
   // once. During a restack the appends to each container are collected, and only the cards not already in the place
   // DuelingBook asks for are moved (the cards coming back from the viewer, say); the final order is DuelingBook's.
   let restacking = false;
+  // The duel layout (OK/Think, Shuffle, Show hand, the docks) followed DuelingBook's screen change only on the next
+  // 1 s tick, so a duel could open with DuelingBook's own button places for up to a second, longer on a busy PC (player
+  // report, 2026-11-20). gotoDuel (rock-paper-scissors, first or second, the field, siding) runs the pass at once, and
+  // once more right after the task: DuelingBook's gotoDueling calls gotoDuel before it sets up the field and shows
+  // Shuffle and Show hand (Codex review), so the second pass places what that setup added, still before the next paint.
+  // During the first pass the field still shows the state before its setup (pile counts visible, so canPlay() passed):
+  // Spellspeed took the Solo hand set in ⚙ then and lost it when the counts hid for the opening (2026-11-24). No plays
+  // until that pass is over.
+  let duelScreenHook = null, duelScreenTimer = 0, duelScreenOpening = false;
+  function duelScreenPass() {
+    if (window.DBETTERRebuilding) return;
+    try { tick(); } catch (error) { console.warn('Spellspeed duel layout', error); }
+  }
+  function hookDuelScreens() {
+    const original = window.gotoDuel;
+    if (typeof original !== 'function' || rules.hasHook(original, duelScreenHook)) return;
+    duelScreenHook = function (...args) {
+      const result = original.apply(this, args);
+      duelScreenOpening = true;
+      try { duelScreenPass(); } finally { duelScreenOpening = false; }
+      clearTimeout(duelScreenTimer); duelScreenTimer = setTimeout(duelScreenPass, 0);
+      return result;
+    };
+    rules.markHook(duelScreenHook, original); Reflect.set(window, 'gotoDuel', duelScreenHook);
+  }
   function hookRestack() {
     if (!window.jQuery) return;
     for (const name of ['shiftDecks', 'shiftDeck', 'shiftExtra', 'shiftGrave', 'shiftBanished']) {
@@ -386,7 +711,7 @@
         if (window.DBETTERRebuilding || restacking) return original.apply(this, args);
         return restack(() => original.apply(this, args));
       };
-      rules.markHook(wrapped, original); wrapped.dbliteRestack = true; window[name] = wrapped;
+      rules.markHook(wrapped, original); wrapped.dbliteRestack = true; Reflect.set(window, name, wrapped);
     }
   }
   function restack(run) {
@@ -451,8 +776,42 @@
   document.addEventListener('error', e => retryImage(e.target), true);
   // An extension can arrive after native image errors. Revisit existing failed
   // artwork too; per-element/source budgets prevent retry loops.
+  // A failed picture is retried at once (its error event, caught on the way down); the full scan runs every fifth second only, for
+  // pictures that failed before this listener (it read every picture of the duel each second: ~4 ms a tick at rest).
+  let imageScan = 0;
+  document.addEventListener('error', event => { const img = event.target; if (img instanceof HTMLImageElement && img.closest?.('#duel,#rps_start,#tp_start')) retryImage(img); }, true);
   function recoverImages() {
+    if (imageScan++ % 5) return;
     for (const img of document.querySelectorAll('#duel img,#rps_start img,#tp_start img')) if (img.complete && img.naturalWidth === 0) retryImage(img);
+  }
+  // "Next game →" follows the replay's chat box (anchor audit 2026-11-11). It used to keep a fixed left of 843 px and
+  // only measured the top, so with the adaptive dock it stayed in the empty profile column while the chat sat in the
+  // dock. Measured in the stage's unscaled pixels (rules.offsetBox): under the box when nothing is in the way, else
+  // above it, else a strip over the box's top edge (the oldest lines, not the newest). Written only on change.
+  const NEXT_GAME_HEIGHT = 17, NEXT_GAME_OBSTACLES = '.cin_txt,.cin_txt+.textinput,.duel_avatar,.dblite-action-history,.lifepoints,#duel>.radiobutton,#show_lbl,#show1_lbl,#show2_lbl,#duel>.like_btn';
+  let nextGameAt = '', nextGameNode = null;
+  // A strip over the chat box's top edge (its oldest lines), stopping short of DuelingBook's refresh button there, which
+  // shows on hover (seen live 2026-11-11: a full-width strip covered it).
+  function chatStrip(duel, chat, parent, height) {
+    const left = chat.left + 2, top = chat.top + 1, refresh = rules.offsetBox(duel.querySelector(':scope>.refresh_btn'), parent);
+    let right = chat.left + chat.width - 2;
+    if (refresh && refresh.top < top + height && refresh.top + refresh.height > top && refresh.left < right && refresh.left + refresh.width > left) right = refresh.left - 2;
+    return { left, top, width: Math.max(20, right - left) };
+  }
+  function placeNextGame(duel, button) {
+    const parent = button.offsetParent, chat = rules.offsetBox(duel.querySelector('.cout_txt'), parent);
+    let spot = '';
+    if (chat) {
+      const obstacles = [...duel.querySelectorAll(NEXT_GAME_OBSTACLES)], free = box => box.top >= 0 && !rules.boxBlocked(box, obstacles, parent, button);
+      const below = { left: chat.left, top: chat.top + chat.height + 3, width: chat.width, height: NEXT_GAME_HEIGHT };
+      const above = { ...below, top: chat.top - NEXT_GAME_HEIGHT - 3 };
+      const at = free(below) ? below : free(above) ? above : chatStrip(duel, chat, parent, NEXT_GAME_HEIGHT);
+      spot = `${at.left}|${at.top}|${at.width}`;
+    }
+    if (spot === nextGameAt && nextGameNode === button) return;
+    nextGameAt = spot; nextGameNode = button;
+    const [left, top, width] = spot.split('|');
+    Object.assign(button.style, spot ? { left: `${left}px`, top: `${top}px`, width: `${width}px` } : { left: '', top: '', width: '' });
   }
   function replayNextGame() {
     const duel = document.getElementById('duel');
@@ -460,16 +819,13 @@
     if (!window.replay || !duel || !visible(duel)) { if (button) button.hidden = true; return; }
     if (!button) {
       button = document.createElement('button'); button.id = 'dblite-next-game'; button.type = 'button'; button.textContent = 'Next game →';
-      button.addEventListener('click', e => { e.preventDefault(); e.stopImmediatePropagation(); if (!button.disabled) window.nextGameE?.(); replayNextGame(); });
+      // With Spellspeed's replay timeline on, the timeline moves there (rewind-ui.js, nextGame).
+      button.addEventListener('click', e => { e.preventDefault(); e.stopImmediatePropagation(); if (!button.disabled && !window.DBETTERRewind?.nextGame?.()) window.nextGameE?.(); replayNextGame(); });
     }
     const parent = document.getElementById('avatar1')?.parentElement || document.getElementById('content') || duel;
     if (button.parentElement !== parent) parent.append(button);
-    const chat = duel.querySelector('.cout_txt'), board = document.getElementById('content') || parent;
-    if (chat && visible(chat)) {
-      const box = chat.getBoundingClientRect(), root = board.getBoundingClientRect(), scale = root.width / 1024 || 1;
-      Object.assign(button.style, { top: ((box.bottom - root.top) / scale + 3) + 'px', width: (box.width / scale) + 'px' });
-    }
-    button.hidden = false;
+    if (button.hidden) button.hidden = false;
+    placeNextGame(duel, button);
     button.disabled = typeof window.nextGameE !== 'function' || !(window.replay_arr || []).some(e => ['Siding', 'Begin next duel', 'Back to RPS'].includes(e.play));
   }
   function startupRecovery() {
@@ -481,9 +837,15 @@
         if (window.DBETTERRebuilding) return original.apply(this, args);
         const engine = window.TweenMax, methods = [], context = { duel: window.duelId, player: window.player1, other: window.player2 };
         if (!engine || window.replay || window.resetting) return original.apply(this, args);
+        // A wrapper put on TweenMax during the call (the duel layout pass that gotoDuel runs, the motion code) keeps this
+        // hook under it after the call, so it cannot be taken off. Once the call has returned the hook only passes
+        // through: left active, its label check dropped every later onComplete and DuelingBook's action queue stopped
+        // (Solo opened with one card drawn, phone 2026-11-23).
+        let finished = false;
         for (const method of ['to', 'fromTo']) {
           const before = engine[method]; if (typeof before !== 'function') continue;
           const hook = function (...params) {
+            if (finished) return before.apply(this, params);
             const at = method === 'fromTo' ? 3 : 2;
             if (name === 'simultaneousDraw') { params[1] = Math.min(Number(params[1]) || .18, .18); return before.apply(this, params); }
             const vars = params[at];
@@ -504,12 +866,13 @@
             if (!settled) handle = setTimeout(check, Math.max(600, (Number(params[1]) + (Number(vars.delay) || 0)) * 1000 + 250));
             return tween;
           };
-          methods.push({ method, before, hook }); engine[method] = hook;
+          if (Reflect.set(engine, method, hook)) methods.push({ method, before, hook });
         }
+        const opening = openingDraw; if (name === 'simultaneousDraw') openingDraw = true;
         try { return original.apply(this, args); }
-        finally { for (const { method, before, hook } of methods) if (engine[method] === hook) engine[method] = before; }
+        finally { openingDraw = opening; finished = true; for (const { method, before, hook } of methods) if (engine[method] === hook) engine[method] = before; }
       };
-      rules.markHook(wrapped, original); startupHooks.set(name, wrapped); window[name] = wrapped;
+      rules.markHook(wrapped, original); startupHooks.set(name, wrapped); Reflect.set(window, name, wrapped);
     }
     const original = window.determineWinner;
     if (typeof original === 'function' && !rules.hasHook(original, rpsReceiptHook)) {
@@ -517,61 +880,89 @@
         // A whole tie animation may complete between polling ticks. Arm the
         // next round on the receipt itself; native controls still gate sending.
         rpsAttempt = null;
-        return original.call(this, data, ...args);
+        const result = original.call(this, data, ...args);
+        queueMicrotask(() => { if (window.document) syncRps(); });
+        return result;
       };
-      rules.markHook(rpsReceiptHook, original); window.determineWinner = rpsReceiptHook;
+      rules.markHook(rpsReceiptHook, original); Reflect.set(window, 'determineWinner', rpsReceiptHook);
     }
   }
   const roomLabelSizes = new WeakMap();
   const roomLabelContents = new WeakMap();
   let roomObserved = null, roomFrame = null;
+  const roomRows = new Map(), roomNames = ['username', 'username1', 'username2', 'username3', 'username4'];
   const dirtyRoomRows = new Set();
+  const roomOptions = { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['style', 'class'] };
+  const lobby = () => {
+    if (document.hidden || window.currentLabel && window.currentLabel !== 'duel_room') return null;
+    // Spellspeed's own Duel Room (app.js) draws its own rows over DuelingBook's: restyling and measuring the hidden
+    // native rows cost ~0.6 s of forced layouts on a 400-duel Watch list (SS-127, 2026-12-03).
+    if (document.documentElement.dataset.saKind === 'own') return null;
+    const room = document.getElementById('duel_room');
+    return visible(room) ? room : null;
+  };
   const collectRoomChanges = records => {
     for (const record of records) {
       const node = record.target.nodeType === 1 ? record.target : record.target.parentElement;
       const row = node?.closest(".duelbutton"); if (row) dirtyRoomRows.add(row);
       for (const added of record.addedNodes) if (added.nodeType === 1) { if (added.matches(".duelbutton")) dirtyRoomRows.add(added); for (const row of added.querySelectorAll(".duelbutton")) dirtyRoomRows.add(row); }
     }
-    if (!window.document || !roomObserved?.isConnected || !dirtyRoomRows.size || roomFrame !== null) return;
-    roomFrame = requestAnimationFrame(() => {
-      roomFrame = null;
-      if (!window.document || !roomObserved?.isConnected) return;
-      roomObserver.disconnect();
-      const rows = [...dirtyRoomRows].filter(row => row.isConnected);
-      roomPresentation(rows); fitRoomLabels(rows.flatMap(row => [...row.querySelectorAll(".username_txt,.title_txt,.title2_txt")])); dirtyRoomRows.clear();
-      roomObserver.observe(roomObserved, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["style", "class"] });
-    });
   };
-  const roomObserver = new MutationObserver(collectRoomChanges);
-
-  const roomRows = new Map();
-  function layoutRoomRows() {
-    const room = document.getElementById('duel_room');
-    if (room !== roomObserved) { roomObserver.disconnect(); roomObserved = room; if (room) { for (const row of room.querySelectorAll('.duelbutton')) dirtyRoomRows.add(row); roomObserver.observe(room, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['style', 'class'] }); } }
+  const roomObserver = new MutationObserver(records => {
+    if (!window.document) return;
+    collectRoomChanges(records);
+    if (roomFrame !== null || !dirtyRoomRows.size || lobby() !== roomObserved) return;
+    roomFrame = requestAnimationFrame(() => { roomFrame = null; if (window.document) layoutRoomRows(false); });
+  });
+  let roomState = '';
+  function layoutRoomRows(checkData = true, safety = false) {
+    const room = lobby();
+    if (room !== roomObserved) {
+      roomObserver.disconnect(); roomObserved = room; roomRows.clear(); dirtyRoomRows.clear(); roomState = '';
+      if (room) {
+        for (const row of room.querySelectorAll('.duelbutton')) dirtyRoomRows.add(row);
+        roomObserver.observe(room, roomOptions);
+      }
+    }
+    if (!room || !window.jQuery) return;
     collectRoomChanges(roomObserver.takeRecords());
-    if (!window.jQuery) return;
-    for (const row of dirtyRoomRows) if (row.isConnected) roomRows.set(row, '');
+    const restyle = roomRestyle(), friends = new Set(window.friends_arr), following = new Set(window.following_arr);
+    const state = JSON.stringify([restyle, [...friends], [...following]]);
+    const keys = ['format_str', 'format', ...roomNames];
+    const field = (data, key) => typeof data[key] === 'string' ? data[key] : '';
+    // Native jQuery data and social lists can change without a mutation.
+    if (checkData || state !== roomState) for (const [row, previous] of roomRows) {
+      if (!room.contains(row)) roomRows.delete(row);
+      else {
+        const data = $(row).data();
+        if (state !== roomState || keys.some((key, index) => field(data, key) !== previous[index])) dirtyRoomRows.add(row);
+      }
+    }
+    roomState = state;
+    if (!dirtyRoomRows.size && !safety) return;
+    if (roomFrame !== null) { cancelAnimationFrame(roomFrame); roomFrame = null; }
+    const rows = [...dirtyRoomRows].filter(row => room.contains(row));
     dirtyRoomRows.clear();
-    const changed = [];
-    // Row data can hold jQuery elements (e.g. format); they are not part of the row's identity and cannot be serialized.
-    const plain = (key, value) => value && typeof value === 'object' && (value.jquery || value.nodeType) ? undefined : value;
-    const stamp = row => JSON.stringify([config.nightMode, $(row).data(), window.friends_arr, window.following_arr, row.innerHTML, row.className], plain);
-    for (const [row, previous] of roomRows) {
-      if (!row.isConnected) { roomRows.delete(row); continue; }
-      if (stamp(row) !== previous) changed.push(row);
-    }
-    if (changed.length) {
-      roomObserver.disconnect(); roomPresentation(changed);
-      fitRoomLabels(changed.flatMap(row => [...row.querySelectorAll('.username_txt,.title_txt,.title2_txt')]));
-      for (const row of changed) roomRows.set(row, stamp(row));
-      if (room) roomObserver.observe(room, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['style', 'class'] });
-    }
+    const relation = name => friends.has(name) ? 'friend' : following.has(name) ? 'following' : '';
+    roomObserver.disconnect();
+    try {
+      roomPresentation(rows, restyle, relation);
+      for (const row of rows) {
+        const data = $(row).data();
+        roomRows.set(row, keys.map(key => field(data, key)));
+      }
+      for (const row of roomRows.keys()) if (!room.contains(row)) roomRows.delete(row);
+      const labels = (safety ? [...roomRows.keys()] : rows).flatMap(row => [...row.querySelectorAll('.username_txt,.title_txt,.title2_txt')]);
+      fitRoomLabels(labels, restyle);
+    } finally { roomObserver.observe(room, roomOptions); }
   }
 
-  function roomPresentation(rows = document.querySelectorAll("#duel_room .duelbutton")) {
-    if (!window.jQuery) return;
+  rules.onDbuddy?.(() => layoutRoomRows());
+  // Spellspeed's own Duel Room rows (grouped heading and tags) go with its look: under a DBuddy theme its CSS steps aside,
+  // so the rows keep DuelingBook's structure, which DBuddy styles (user's report, 2026-11-12: name and rating overlapped).
+  const roomRestyle = () => config.nightMode && !rules.dbuddy().theme;
+  function roomPresentation(rows, restyle, relation) {
     for (const row of rows) {
-      if (!roomRows.has(row)) roomRows.set(row, '');
       // Keep the native controls and handlers; only group their layout.
       const data = $(row).data();
       const format = data.format_str || (typeof data.format === 'string' && data.format) || row.closest('.format')?.id || '';
@@ -579,7 +970,7 @@
       // WatchButton uses the native note field for these formats' Rated label.
       const ratedNote = row.classList.contains('watchbutton') && ['yr', 'gr', 'er', 'sr'].includes(format) && note?.textContent.trim() === '(Rated)';
       let metadata = row.querySelector('.dblite-room-meta');
-      if (config.nightMode) {
+      if (restyle) {
         if (!metadata) {
           metadata = document.createElement('div'); metadata.className = 'dblite-room-meta';
           row.append(metadata);
@@ -590,7 +981,7 @@
       } else if (metadata) { row.append(...metadata.childNodes); metadata.remove(); }
       let heading = row.querySelector('.dblite-room-heading');
       const username = row.querySelector('.username_txt'), rating = row.querySelector('.rating_txt');
-      if (config.nightMode && username && rating) {
+      if (restyle && username && rating) {
         if (!heading) {
           heading = document.createElement('div'); heading.className = 'dblite-room-heading';
           row.insertBefore(heading, username);
@@ -601,14 +992,22 @@
       row.classList.toggle('dblite-room-tag', !!row.querySelector('.title2_txt'));
       row.classList.toggle('dblite-room-rated', format === 'ar');
       row.classList.toggle('dblite-room-hide-match', ['ar', 'yr', 'yu'].includes(format) && /^Match\b/i.test(row.querySelector('.game_type')?.textContent.trim() || ''));
-      row.classList.toggle('dblite-room-no-meta', config.nightMode && !!metadata && ![...metadata.children].some(node => getComputedStyle(node).display !== 'none'));
-      const names = [...new Set(['username', 'username1', 'username2', 'username3', 'username4'].map(key => data[key])
+      row.classList.toggle('dblite-room-no-meta', restyle && !!metadata && ![...metadata.children].some(node => getComputedStyle(node).display !== 'none'));
+      const names = [...new Set(roomNames.map(key => data[key])
         .filter(value => typeof value === 'string' && value))].sort((a, b) => b.length - a.length);
-      const relation = name => window.friends_arr?.includes(name) ? 'friend' : window.following_arr?.includes(name) ? 'following' : '';
-      const relationships = names.map(name => [name, relation(name)]);
       for (const label of row.querySelectorAll('.username_txt,.title_txt,.title2_txt')) {
-        const text = label.textContent, key = JSON.stringify([text, relationships]);
-        if (roomLabelContents.get(label) === key && label.querySelector('.dblite-room-name')) continue;
+        const text = label.textContent, key = JSON.stringify([text, names]);
+        const currentNames = label.querySelectorAll('.dblite-room-name');
+        if (roomLabelContents.get(label) === key && currentNames.length) {
+          for (const node of currentNames) {
+            const kind = relation(node.textContent);
+            node.classList.toggle('dblite-room-friend', kind === 'friend');
+            node.classList.toggle('dblite-room-following', kind === 'following');
+            const title = kind === 'friend' ? 'Friend' : kind === 'following' ? 'Following' : '';
+            if (node.title !== title) node.title = title;
+          }
+          continue;
+        }
         if (!names.length) continue;
         const parts = document.createDocumentFragment();
         // Match only the displayed text. Never restore a name censored by DB.
@@ -637,8 +1036,8 @@
     }
   }
 
-  function fitRoomLabels(labels = document.querySelectorAll("#duel_room .duelbutton :is(.username_txt,.title_txt,.title2_txt)")) {
-    if (!config.nightMode) return;
+  function fitRoomLabels(labels, restyle) {
+    if (!restyle) { for (const label of labels) label.querySelectorAll('.dblite-room-player').forEach(player => { player.style.fontSize = ''; }); return; }
     for (const label of labels) {
       if (!label.clientWidth || !label.clientHeight) continue;
       const key = `${label.textContent}:${label.clientWidth}:${label.clientHeight}`;
@@ -675,7 +1074,7 @@
   }
   const profilePictures = new WeakMap();
   function profileTabReady() {
-    return !window.replay && !(window.duel_active && window.duelist) && !window.unsavedChanges && !conflict() &&
+    return !window.replay && !(rules.duelOn() && window.duelist) && !window.unsavedChanges && !conflict() &&
       !!window.username && window.websocket?.readyState === 1 && typeof window.loadProfile === 'function' && typeof window.leaveDuelRoom === 'function';
   }
   window.addEventListener('message', event => {
@@ -714,7 +1113,7 @@
     panel.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left - w - 8 < 8 ? r.right + 8 : r.left - w - 8)) + 'px';
     panel.style.top = Math.max(8, Math.min(innerHeight - h - 8, r.top + r.height / 2 - h / 2)) + 'px';
   }
-  document.addEventListener('mousedown', event => { if (avatarPanel && !avatarPanel.contains(event.target) && !event.target.closest?.('.duel_avatar')) closeAvatarMenu(); }, true);
+  document.addEventListener('mousedown', event => { if (rules.skipInput(event)) return; if (avatarPanel && !avatarPanel.contains(event.target) && !event.target.closest?.('.duel_avatar')) closeAvatarMenu(); }, true);
   function profilePicture(avatar, enabled) {
     const picture = avatar.querySelector(':scope > .image'); if (!picture) return;
     // Touch: anywhere on the avatar, DuelingBook's rating and name overlays included, opens the menu.
@@ -738,10 +1137,12 @@
       }, true);
     }
     picture.classList.toggle('dblite-profile-picture', enabled);
-    if (enabled) { picture.setAttribute('role', 'button'); picture.tabIndex = 0; picture.title = avatar.querySelector('.dblite-profile-button')?.title || 'View player profile'; }
-    else for (const [key, value] of Object.entries(profilePictures.get(picture))) { if (value === null) picture.removeAttribute(key); else picture.setAttribute(key, value); }
+    // Written only when it changes (this runs on every tick).
+    const attr = (key, value) => { if (picture.getAttribute(key) !== value) { if (value === null) picture.removeAttribute(key); else picture.setAttribute(key, value); } };
+    if (enabled) { attr('role', 'button'); attr('tabindex', '0'); attr('title', avatar.querySelector('.dblite-profile-button')?.title || 'View player profile'); }
+    else for (const [key, value] of Object.entries(profilePictures.get(picture))) attr(key, value);
   }
-  function spectatorProfiles() {
+  function spectatorProfiles(avatars = document.querySelectorAll('#duel .duel_avatar')) {
     if (profileOrigin) {
       const onProfile = /^profile_viewer2?$/.test(window.currentLabel || '');
       const name = document.getElementById('profile_username_txt')?.value.trim() || document.querySelector('#profile_viewer .username_txt')?.textContent.trim();
@@ -754,7 +1155,7 @@
     // Watching a match, between its games too (siding, choosing who goes first): user, 2026-10-28.
     const watching = (window.duel_active || /^(?:siding|tp_start|rps_start|duel_start)/.test(window.currentLabel || '')) && !window.duelist && !window.unsavedChanges && !conflict();
     const enabled = watching && (window.replay || (typeof window.loadProfile === 'function' && typeof window.leaveDuelRoom === 'function'));
-    for (const avatar of document.querySelectorAll('#duel .duel_avatar')) {
+    for (const avatar of avatars) {
       let button = avatar.querySelector('.dblite-profile-button');
       const displayed = [...(avatar.querySelector('.username_txt')?.childNodes || [])]
         .find(node => node.nodeType === 3)?.textContent.trim();
@@ -799,6 +1200,7 @@
           const source = [...document.querySelectorAll('#duel_room .watchbutton')].find(row => $(row).data('id') === id);
           profileOrigin = id ? { id, password: !!(source && $(source).data('password')), watching: true, username: before, pending: true } : null;
           // The same route as DB's native user menu, including spectator exit.
+          document.dispatchEvent(new CustomEvent('dblite-leaving', { detail: { name: before } }));
           window.leaveDuelRoom(); window.loadProfile(before); profileReturn();
           document.getElementById('online_users')?.style.setProperty('display', 'none');
         });
@@ -810,10 +1212,21 @@
     }
   }
 
+  let rpsTimer = null;
+  const onRps = () => config.autoRps && window.currentLabel === 'rps_start' && window.duelist &&
+    !window.replay && !window.solo && !document.hidden;
+  function syncRps() {
+    if (!onRps()) {
+      if (rpsTimer !== null) { clearInterval(rpsTimer); rpsTimer = null; }
+      rpsAttempt = null; return;
+    }
+    if (rpsTimer === null) rpsTimer = setInterval(syncRps, 250);
+    autoRps();
+  }
   function autoRps() {
-    if (window.DBETTERRebuilding) return;
-    if (!config.autoRps || !window.jQuery || window.currentLabel !== 'rps_start' || !window.duelist ||
-        window.replay || window.solo || window.paused || document.hidden || conflict() ||
+    // DBuddy's Auto rock-paper-scissors, when its user switched it on, picks instead (docs/dbuddy-compat.md).
+    if (!window.jQuery || window.DBETTERRebuilding || rules.dbuddy().tools.has('rpsAuto')) return;
+    if (window.paused || conflict() ||
         !window.duelId || window.Player1?.() !== window.player1 || window.player1?.username !== window.username) {
       rpsAttempt = null; return;
     }
@@ -835,14 +1248,14 @@
     catch (error) { console.warn('Spellspeed random RPS:', error); }
   }
 
-  function announce(message) {
+  function announce(message, ms = 3500) {
     let node = document.getElementById('dblite-status');
     if (!node) {
       node = document.createElement('div'); node.id = 'dblite-status';
       node.setAttribute('role', 'status'); document.body.appendChild(node);
     }
     node.textContent = message; node.hidden = false;
-    clearTimeout(statusTimer); statusTimer = setTimeout(() => { node.hidden = true; }, 3500);
+    clearTimeout(statusTimer); statusTimer = setTimeout(() => { node.hidden = true; }, ms);
   }
 
   function conflict() { return typeof window.DBO_chooseZone === 'function'; }
@@ -853,7 +1266,7 @@
   }
   const queueBusy = () => !!(window.stopQueue || window.actionsQueue?.length);
   function canPlay(allowEffect = false, duringAnimation = false) {
-    if (!window.jQuery || !window.duel_active || !window.duelist || window.replay ||
+    if (duelScreenOpening || !window.jQuery || !rules.duelOn() || !window.duelist || window.replay ||
         window.automatic || window.tag_duel || window.paused || conflict()) return false;
     if (!Array.isArray(window.player1?.all_cards_arr)) return false;
     if (queueBusy() && !duringAnimation && !(allowEffect && effectAllowsDrag())) return false;
@@ -907,23 +1320,23 @@
     window.drawCardE();
   }
 
-  function declarationChatCall(original, receiver, args, accepts = () => true) {
-    const addLine = window.addLine;
-    if (typeof addLine !== 'function') return original.apply(receiver, args);
-    // Tag native system output, retaining the DOM, logs and commands. Ordinary
-    // player messages never pass through this declaration-only scope.
-    const scopedLine = function (...lineArgs) {
-      if (!accepts(lineArgs[0])) return addLine.apply(this, lineArgs);
-      const chat = document.querySelector('#duel .cout_txt');
-      // DB's scrollpane adapter may append inside an OverlayScrollbars viewport.
-      const before = new Set(chat?.querySelectorAll('span,br'));
-      const returned = addLine.apply(this, lineArgs);
-      for (const child of chat?.querySelectorAll('span,br') || []) if (!before.has(child)) child.classList.toggle('dblite-declaration-chat', true);
-      return returned;
-    };
-    window.addLine = scopedLine;
+  // Marks the system lines DuelingBook adds during a declaration, keeping its DOM, logs and commands. DuelingBook made
+  // addLine read-only on 2026-11-25, so it is not wrapped: what the call added to the chat is found afterwards.
+  // line: only that line (its span and line break); without it, every line added.
+  function declarationChatCall(original, receiver, args, line = null) {
+    const nodes = () => document.querySelectorAll('#duel .cout_txt span, #duel .cout_txt br');
+    let before = null;
+    try { before = new Set(nodes()); } catch {}
     try { return original.apply(receiver, args); }
-    finally { if (window.addLine === scopedLine) window.addLine = addLine; }
+    finally {
+      try {
+        for (const node of before ? nodes() : []) {
+          if (before.has(node)) continue;
+          const said = node.nodeName === 'BR' ? node.previousElementSibling : node;
+          if (line === null || said && !before.has(said) && said.textContent === line) node.classList.add('dblite-declaration-chat');
+        }
+      } catch {}
+    }
   }
   function trackDragEffects() {
     if (conflict()) { dragEffect = null; return; }
@@ -947,7 +1360,7 @@
           const data = args[1];
           // Some received declarations also include a separate system line.
           return data?.play === 'Declare' && data.line && workbench?.prepareDeclare(data) ?
-            declarationChatCall(original, this, args, line => line === data.line) : original.apply(this, args);
+            declarationChatCall(original, this, args, String(data.line)) : original.apply(this, args);
         }
         clearPileHover();
         dragEffect = null;
@@ -972,6 +1385,7 @@
               const play = clip.play; let received = false;
               clip.play = function (...playArgs) {
                 hideSpark(config.animations && config.declareGlow);
+                if (!(config.animations && config.declareGlow)) placeNativeSpark(clip, declaration);
                 const result = play.apply(this, playArgs);
                 if (!received) {
                   received = true;
@@ -982,20 +1396,41 @@
             }
             return clip;
           };
-          window.createSVGAnimation = scopedFactory;
+          Reflect.set(window, 'createSVGAnimation', scopedFactory);
         }
         let result;
         try { result = declaration ? declarationChatCall(original, this, args) : original.apply(this, args); }
         finally {
-          if (scopedFactory && window.createSVGAnimation === scopedFactory) window.createSVGAnimation = factory;
+          if (scopedFactory && window.createSVGAnimation === scopedFactory) Reflect.set(window, 'createSVGAnimation', factory);
         }
         if (name === 'targetCardResponse') workbench?.targetReceived(args[1]);
         if (effect && window.actionsQueue === queue && queue[0] === action && window.stopQueue &&
             effect.duelId === window.duelId && effect.player === window.player1) dragEffect = effect;
         return result;
       };
-      rules.markHook(wrapped, original); wrappers.set(name, wrapped); window[name] = wrapped;
+      rules.markHook(wrapped, original); wrappers.set(name, wrapped); Reflect.set(window, name, wrapped);
     }
+  }
+  // DuelingBook places a Declare spark from a viewed pile on its own hidden
+  // viewer card, under Spellspeed's fan. Move it over the fan tile instead.
+  function placeNativeSpark(clip, declaration) {
+    const tile = workbench?.declareTile?.(declaration.card), mc = document.getElementById(clip.mc?.id);
+    const node = mc?.closest?.('svg') || mc;
+    if (!tile || !node?.isConnected) return;
+    const box = node.getBoundingClientRect(), target = tile.getBoundingClientRect();
+    const native = declaration.card[0]?.querySelector(':scope > .content')?.getBoundingClientRect();
+    const size = (box.width || 220) * (native?.width ? target.width / native.width : 1);
+    const host = document.createElement('div');
+    host.className = 'dblite-native-spark';
+    host.style.cssText = `position:fixed;left:${target.left + target.width / 2}px;top:${target.top + target.height / 2}px;` +
+      'width:0;height:0;z-index:2147483002;pointer-events:none';
+    for (const [key, value] of [['position', 'absolute'], ['left', '0'], ['top', '0'], ['margin', '0'],
+      ['width', size + 'px'], ['height', size + 'px'], ['transform', 'translate(-50%,-50%)']]) node.style.setProperty(key, value, 'important');
+    host.append(node); document.body.append(host);
+    // DuelingBook stops and removes the spark itself; drop the empty host.
+    const watch = new MutationObserver(() => { if (!host.firstElementChild || !mc.isConnected) { watch.disconnect(); host.remove(); } });
+    watch.observe(host, { childList: true, subtree: true });
+    window.setTimeout(() => { watch.disconnect(); host.remove(); }, 4000);
   }
   function pendingSelection() {
     return window.attacking_card || window.overlaying_card ||
@@ -1023,6 +1458,7 @@
       onField: field.some(item => same(item, card)),
       inMonsterZone: [...Array.from({ length: 5 }, (_, i) => p[`m${i + 1}`]), window.linkLeft, window.linkRight].some(item => same(item, card)),
       link: front?.data('monster_color') === 'Link',
+      xyz: front?.data('monster_color') === 'Xyz',
       trap: front?.data('card_type') === 'Trap',
       fieldSpell: front?.data('type') === 'Field',
       extra: includes(p.extra_arr, card),
@@ -1030,6 +1466,7 @@
       viewedExtra: includes(p.extra_arr, card) && window.viewing === 'Extra Deck',
       faceUpExtraPendulum: includes(p.extra_arr, card) && faceUpPendulum(card),
       viewedDeck: includes(p.main_arr, card) && window.viewing === 'Deck',
+      faceUpBanished: includes(p.banished_arr, card) && !card.data('face_down'),
       monster: front?.data('card_type') === 'Monster',
       pendulum: !!front?.data('pendulum'),
       name: front?.data('name') || 'Card'
@@ -1101,7 +1538,7 @@
     return null;
   }
   function replaceHoverMenu(card) {
-    return config.contextMenu && !!workbench && window.duel_active && window.duelist &&
+    return config.contextMenu && !!workbench && rules.duelOn() && window.duelist &&
       !window.automatic && !window.tag_duel && !window.replay && !conflict() &&
       visible(document.getElementById('cig1_txt')) && !!menuSource(card);
   }
@@ -1137,6 +1574,10 @@
     if (top < gap) top = c.bottom + m.height <= innerHeight - gap ? c.bottom : Math.max(gap, innerHeight - gap - m.height);
     menu.style.top = `${(parseFloat(menu.style.top) || 0) + (top - m.top) / unit}px`;
   }
+  // The class hides the Deck dock and the Classic switch under DuelingBook's own card menu. DuelingBook can keep
+  // menu_card set after its menu is gone (seen 2026-11-17 in Solo: a hand card, menu detached), which left ＋ and Draw
+  // hidden for the rest of the duel; the menu element itself decides.
+  function nativeMenuShown() { return !!window.menu_card && !!window.menu?.[0]?.isConnected; }
   function cardMenus() {
     const original = window.showMenu;
     if (typeof original === 'function' && !rules.hasHook(original, wrappers.get('showMenu'))) {
@@ -1144,23 +1585,27 @@
       // to cardMenuE, and their separate hover preview must keep working.
       const wrapped = function (card, ...args) {
         if (window.DBETTERRebuilding) return original.call(this, card, ...args);
-        if (replaceHoverMenu(card)) { window.menu_reason = 'Use the right-click card menu'; return; }
+        // DBuddy's card hotkeys and extra card actions work through DuelingBook's own hover menu: while one is on,
+        // the hover menu stays (Spellspeed's right-click menu still opens on right-click).
+        // DBuddy's pile wheel clicks "View deck" / "View ED" in DuelingBook's own pile menu: that one menu shows too.
+        if (!rules.dbuddy().cardMenus && !rules.dbuddyPileAction?.() && replaceHoverMenu(card)) { window.menu_reason = 'Use the right-click card menu'; return; }
+        rules.addFieldZoneEntries(card, args[0], window.player1);
         const result = original.call(this, card, ...args);
         // DuelingBook lifts a hand card itself when its menu opens; a second lift covers the bottom entries.
         if (window.menu_card) { if (same(window.menu_card, $(raisedHand))) lowerHand(); document.documentElement.classList.toggle('dblite-native-menu-open', true); }
         alignViewerMenu(); fitMenu();
         return result;
       };
-      rules.markHook(wrapped, original); wrappers.set('showMenu', wrapped); window.showMenu = wrapped;
+      rules.markHook(wrapped, original); wrappers.set('showMenu', wrapped); Reflect.set(window, 'showMenu', wrapped);
     }
     const remove = window.removeCardMenu;
     if (typeof remove === 'function' && !rules.hasHook(remove, wrappers.get('removeCardMenu'))) {
       const wrapped = function (...args) {
-        if (window.DBETTERRebuilding) return remove.apply(this, args); try { return remove.apply(this, args); } finally { if (!window.menu_card) document.documentElement.classList.toggle('dblite-native-menu-open', false); } };
-      rules.markHook(wrapped, remove); wrappers.set('removeCardMenu', wrapped); window.removeCardMenu = wrapped;
+        if (window.DBETTERRebuilding) return remove.apply(this, args); try { return remove.apply(this, args); } finally { if (!nativeMenuShown()) document.documentElement.classList.toggle('dblite-native-menu-open', false); } };
+      rules.markHook(wrapped, remove); wrappers.set('removeCardMenu', wrapped); Reflect.set(window, 'removeCardMenu', wrapped);
     }
-    if (!window.menu_card) document.documentElement.classList.toggle('dblite-native-menu-open', false);
-    if (window.menu_card && replaceHoverMenu(window.menu_card)) window.removeCardMenu?.('DBETTER right-click actions');
+    if (!nativeMenuShown()) document.documentElement.classList.toggle('dblite-native-menu-open', false);
+    if (!rules.dbuddy().cardMenus && !rules.dbuddyPileAction?.() && window.menu_card && replaceHoverMenu(window.menu_card)) window.removeCardMenu?.('DBETTER right-click actions');
   }
   // Collect every native entry, including card-specific labels and command IDs.
   // Temporary capture bypasses only rendering and is restored even on failure.
@@ -1169,14 +1614,36 @@
     const original = window.showMenu, previousCard = window.menu_card;
     const previousReason = window.menu_reason;
     let choices = [];
-    window.showMenu = (target, entries) => {
+    const capture = function (target, entries) {
       if (same(target, card) && Array.isArray(entries)) choices = entries
         .filter(entry => entry && typeof entry.data === 'string')
         .map(entry => ({ data: entry.data, label: typeof entry.label === 'string' ? entry.label : '' }));
     };
+    if (!Reflect.set(window, 'showMenu', capture)) return [];
     window.menu_card = null;
     try { window.cardMenuE.call(card.find('.content:first')[0]); }
-    finally { window.showMenu = original; window.menu_card = previousCard; window.menu_reason = previousReason; }
+    finally { Reflect.set(window, 'showMenu', original); window.menu_card = previousCard; window.menu_reason = previousReason; }
+    return rules.addFieldZoneEntries(card, choices, window.player1);
+  }
+  // DuelingBook's own Deck and Extra Deck pile menus (its hover menu on the closed pile: Show, Flip Deck, Banish random
+  // ED card…). Spellspeed's right-click actions hide that hover menu, so the viewer's Actions menu lists these entries
+  // (user report, 2026-11-17: no way to show the Extra Deck). DuelingBook builds them only while no list is open, so
+  // the capture clears `viewing` for the call; nothing is rendered or sent, and native state is always restored.
+  function pileEntries(zone) {
+    const build = ({ Deck: window.showDeckMenu, 'Extra Deck': window.showExtraDeckMenu })[zone];
+    const pile = window.player1?.[zone === 'Deck' ? 'main_arr' : 'extra_arr'];
+    if (typeof build !== 'function' || typeof window.showMenu !== 'function' || !pile?.length) return [];
+    const original = window.showMenu, previousCard = window.menu_card, previousReason = window.menu_reason, previousViewing = window.viewing;
+    let choices = [];
+    const capture = function (target, entries) {
+      if (same(target, pile[0]) && Array.isArray(entries)) choices = entries
+        .filter(entry => entry && typeof entry.data === 'string')
+        .map(entry => ({ data: entry.data, label: typeof entry.label === 'string' ? entry.label : '' }));
+    };
+    if (!Reflect.set(window, 'showMenu', capture)) return [];
+    window.menu_card = null; window.viewing = '';
+    try { build(); } catch (error) { choices = []; console.warn('Spellspeed:', error); }
+    finally { Reflect.set(window, 'showMenu', original); window.menu_card = previousCard; window.menu_reason = previousReason; window.viewing = previousViewing; }
     return choices;
   }
   function allowedActions(card) {
@@ -1197,7 +1664,7 @@
   function shortcutReady() {
     return config.shortcuts && !document.hidden && canPlay() && !pendingSelection() &&
       !gesture && !pendingAttach && !workbench?.busy() && !typingAt(document.activeElement) &&
-      !document.querySelector('.dblite-panel,.dblite-view-settings,.dblite-opponent-choice') &&
+      !document.querySelector('.dblite-panel:not(.dblite-effect-pick),.dblite-view-settings,.dblite-opponent-choice') &&
       !/Picking|Choosing|shuffle/i.test(window.viewing || '');
   }
   function shortcutButton(key) {
@@ -1229,9 +1696,9 @@
     if (!key || !canPlay() || !shortcutButton(key)) return;
     signal(key, !!event.detail.long);
   });
-  function targetHovered() {
-    if (!hoveredNode?.isConnected || !visible(hoveredNode)) return;
-    const card = menuCard(hoveredNode);
+  function targetHovered(node = hoveredNode) {
+    if (!node?.isConnected || !visible(node)) return;
+    const card = menuCard(node);
     if (!card || !menuSource(card) || card.data('fake_card') || card.hasClass('xyzmaterial')) return;
     if (window.TweenMax?.isTweening?.(card)) return;
     if (allowedActions(card).includes('Target')) window.cardMenuClicked?.(card, 'Target');
@@ -1239,6 +1706,15 @@
     // the owned-card menu. It retains DB's target class and viewer restrictions.
     else if (card.hasClass('target') && typeof window.targetCard === 'function') window.targetCard.call(card[0]);
   }
+  // A middle click (mouse wheel) on a card targets it, like the Target key (user, 2026-11-18). Your own Deck and Extra
+  // Deck open their actions instead (workbench.js). Prevented so Chrome does not start auto-scrolling.
+  document.addEventListener('mousedown', event => { if (rules.skipInput(event)) return;
+    if (event.button !== 1 || !rules.duelOn() || window.replay || !window.duelist || !canPlay() ||
+        event.target.closest?.('#deck_hidden,#extra_hidden,input,textarea,select,button,.dblite-menu,.dblite-panel')) return;
+    const node = event.target.closest?.('.dblite-fan-card,.card'), card = node && menuCard(node);
+    if (!card || ['main_arr', 'extra_arr'].some(key => includes(window.player1?.[key], card))) return;
+    event.preventDefault(); targetHovered(node);
+  }, true);
   function cancelShortcuts() {
     for (const press of heldKeys.values()) clearTimeout(press.timer);
     heldKeys.clear();
@@ -1269,8 +1745,109 @@
   function shortcutContext(press) {
     return shortcutReady() && press.duelId === window.duelId && press.player === window.player1;
   }
-  document.addEventListener('keydown', event => {
+  // DBuddy's duel hotkeys (on by default: A, S, T, D, R, H…) act before Spellspeed and take the key. The first time
+  // one of them takes a key Spellspeed also uses in this duel, say so once (docs/dbuddy-compat.md).
+  const dbuddyKeys = new Set();
+  const keyActionNames = { ok: 'OK', think: 'Thinking', extra: 'Extra Deck', deck: 'Deck', grave: 'Graveyard', banished: 'Banished', hand: 'Hand',
+    declare: 'Declare', target: 'Target', sort: 'Sort', peek: 'Peek', wheel: 'Position wheel' };
+  // DBuddy 2.2.3's default duel hotkeys, to name the clash and to pick a key that is free in both for the one-click fix.
+  const dbuddyDefaultKeys = { a: 'OK', s: 'Shuffle', t: 'Thinking', d: 'Draw', m: 'Mill', r: 'Random discard', h: 'Halve LP', n: 'Nibiru',
+    g: 'Chat 1', 1: 'Draw Phase', 2: 'Standby Phase', 3: 'Main Phase 1', 4: 'Battle Phase', 5: 'Main Phase 2', 6: 'End Phase' };
+  const spareKeys = ['f', 'b', 'j', 'k', 'l', 'u', 'i', 'o', 'p', 'y', 'x', 'v'];
+  function spareKey() {
+    const used = new Set(Object.values(config.keys));
+    return spareKeys.find(key => !used.has(key) && !Object.hasOwn(dbuddyDefaultKeys, key) && !dbuddyKeys.has(key)) || null;
+  }
+  let keyClash = null, keyClashTimer = 0;
+  function closeKeyClash() { clearTimeout(keyClashTimer); keyClash?.remove(); keyClash = null; }
+  function dbuddyTookKey(event) {
+    const key = event.key?.toLowerCase(), action = Object.keys(config.keys).find(action => config.keys[action] === key);
+    if (!action || !config.shortcuts || dbuddyKeys.has(key) || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+        !rules.dbuddy().present || event.composedPath().some(typingAt) || !shortcutReady()) return;
+    dbuddyKeys.add(key);
+    // User, 2026-11-12: Spellspeed keeps its keys; a clash is the user's to settle, by rebinding or turning one off, with a
+    // one-click fix: Spellspeed's key moves to one that is free in both. DBuddy's own settings are never changed.
+    const name = keyActionNames[action] || action, theirs = dbuddyDefaultKeys[key], spare = spareKey();
+    closeKeyClash();
+    const note = keyClash = document.createElement('div'); note.className = 'dblite-key-clash'; note.setAttribute('role', 'status');
+    const close = document.createElement('button'); close.type = 'button'; close.className = 'dblite-key-clash-close';
+    close.textContent = '×'; close.setAttribute('aria-label', 'Close'); close.addEventListener('click', closeKeyClash);
+    const text = document.createElement('p');
+    text.textContent = `Hotkey clash: ${rules.keyLabel(key)} is Spellspeed’s ${name} key and DBuddy’s ${theirs ? `${theirs} hotkey` : 'duel hotkey'}, and DBuddy acted first.`;
+    const other = document.createElement('p'); other.className = 'dblite-key-clash-other';
+    other.textContent = 'Or turn off DBuddy’s Duel hotkeys (DBuddy › Duel › Hotkeys and mouse).';
+    note.append(close, text);
+    if (spare) {
+      const fix = document.createElement('button'); fix.type = 'button'; fix.className = 'dblite-key-clash-fix';
+      fix.textContent = `Use ${rules.keyLabel(spare)} for Spellspeed’s ${name}`;
+      fix.addEventListener('click', () => {
+        window.postMessage({ type: 'DBLITE_QUICK', key: { action, value: spare } }, location.origin);
+        text.textContent = `Spellspeed’s ${name} key is now ${rules.keyLabel(spare)}. You can change it in Spellspeed’s settings.`;
+        fix.remove(); other.remove(); clearTimeout(keyClashTimer); keyClashTimer = setTimeout(closeKeyClash, 5000);
+      });
+      note.append(fix);
+    }
+    note.append(other); document.body.append(note);
+    keyClashTimer = setTimeout(closeKeyClash, 20000);
+  }
+  // Playtest F7 (2026-11-04): nothing in a duel said which keys Spellspeed uses, which modifier does what on a drop, or
+  // where its settings are. ? (any layout's ?, Shift included) lists what is switched on, with a link to All settings.
+  let keySheet = null;
+  const keySheetReady = () => config.shortcuts && !!rules.duelOn() && !!window.duelist && !window.replay && !document.hidden;
+  function closeKeySheet() { keySheet?.remove(); keySheet = null; }
+  function keySheetRows() {
+    const k = action => rules.keyLabel(config.keys[action] || ''), keys = [], drops = [];
+    if (config.signalKeys) keys.push([k('ok'), 'OK · hold: keep going'], [k('think'), 'Thinking · hold: big think']);
+    if (config.zoneKeys) keys.push([['extra', 'deck', 'grave', 'banished'].map(k).join(' '),
+      'Open the Extra Deck, Deck, GY or banished' + (config.zoneKeysSend ? ' · over your card: send it there' : '')]);
+    if (config.zoneKeys && config.zoneKeysSend) keys.push([k('hand'), 'Over your card: send it to the hand']);
+    if (config.cardKeys) keys.push([k('declare'), 'Declare the card under the pointer'], [k('target'), 'Target the card under the pointer']);
+    if (config.sortKey) keys.push([k('sort'), 'Sort the open pile viewer']);
+    if (config.peekKey) keys.push([k('peek'), 'See through the open pile viewer']);
+    if (config.drag) keys.push([k('wheel'), 'Position wheel on / off (◎ Wheel / ⌨ Direct)']);
+    if (config.drag) {
+      drops.push(['Drop', config.dropWheel ? 'On an empty zone, the wheel asks how to play the card'
+        : 'Monster: Special Summon in Attack · Spell: activate · Trap: Set']);
+      if (config.dragDefense) drops.push(['Shift + drop', 'Defense · Set a Spell · Trap face-up · bottom of Deck · banish face-down']);
+      if (config.normalSummon) drops.push(['Ctrl + drop', 'Normal Summon from the hand']);
+      if (config.dragSet) drops.push(['Alt + drop', 'Set a monster from the hand']);
+    }
+    drops.push([config.contextMenu ? 'Right-click' : 'Hover', 'A card’s actions' + (config.contextMenu ? ' (DuelingBook’s hover menu is off: All settings › Right-click actions)' : '')]);
+    return { keys, drops };
+  }
+  function toggleKeySheet() {
+    if (keySheet) { closeKeySheet(); return; }
+    const sheet = keySheet = document.createElement('div'); sheet.className = 'dblite-key-sheet';
+    sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Spellspeed keys');
+    const head = document.createElement('header'), title = document.createElement('strong'), close = document.createElement('button');
+    title.textContent = 'Spellspeed keys'; close.type = 'button'; close.textContent = '×'; close.title = 'Close (? or Esc)';
+    close.setAttribute('aria-label', 'Close'); close.addEventListener('click', closeKeySheet); head.append(title, close);
+    const { keys, drops } = keySheetRows(), table = (caption, rows) => {
+      if (!rows.length) return [];
+      const h = document.createElement('h3'), list = document.createElement('dl'); h.textContent = caption;
+      for (const [key, what] of rows) {
+        const dt = document.createElement('dt'), dd = document.createElement('dd');
+        dt.textContent = key; dd.textContent = what; list.append(dt, dd);
+      }
+      return [h, list];
+    };
+    const foot = document.createElement('footer'), open = document.createElement('button'), hint = document.createElement('span');
+    open.type = 'button'; open.textContent = 'All settings'; open.title = 'Change the keys and switch features on or off';
+    open.addEventListener('click', () => { window.postMessage({ type: 'DBLITE_OPEN_OPTIONS' }, location.origin); closeKeySheet(); });
+    hint.textContent = 'Also from Spellspeed’s toolbar button. ? or Esc closes.';
+    foot.append(open, hint);
+    sheet.append(head, ...table('Keys', keys), ...table('Mouse', drops), foot);
+    document.body.append(sheet); close.focus({ preventScroll: true });
+  }
+  document.addEventListener('keydown', event => { if (rules.skipInput(event)) { dbuddyTookKey(event); return; }
     const key = event.key.toLowerCase();
+    if (event.key === 'Escape' && keySheet) closeKeySheet();
+    if (event.key === '?' && !event.ctrlKey && !event.altKey && !event.metaKey && !event.isComposing &&
+        (keySheet || keySheetReady()) && !event.composedPath().some(typingAt)) {
+      event.preventDefault(); event.stopImmediatePropagation(); cancelShortcuts();
+      if (!event.repeat) toggleKeySheet();
+      return;
+    }
     if (event.key === 'Escape' || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing) { cancelShortcuts(); return; }
     const action = Object.keys(config.keys).find(action => config.keys[action] === key);
     const enabled = ['ok', 'think'].includes(action) ? config.signalKeys : ['declare', 'target'].includes(action) ? config.cardKeys : action === 'wheel' ? config.drag : ['extra', 'deck', 'grave', 'banished', 'hand'].includes(action) && config.zoneKeys;
@@ -1289,9 +1866,9 @@
     } else if (key === config.keys.target) targetHovered();
     else if (key === config.keys.declare) declareHovered();
     else if (action === 'wheel') toggleWheel();
-    else if (!sendHovered(action) && action !== 'hand') workbench?.togglePile(({ extra: 'Extra Deck', deck: 'Deck', grave: 'Graveyard', banished: 'Banished' })[action]);
+    else if (!sendHovered(action) && action !== 'hand' && !window.DBLiteOwnDuel?.togglePile?.({ extra: 'me-extra', deck: 'me-deck', grave: 'me-grave', banished: 'me-banished' }[action])) workbench?.togglePile(({ extra: 'Extra Deck', deck: 'Deck', grave: 'Graveyard', banished: 'Banished' })[action]);
   }, true);
-  document.addEventListener('keyup', event => {
+  document.addEventListener('keyup', event => { if (rules.skipInput(event)) return;
     // Match keyup by letter even if Shift was pressed during a hold.
     const key = event.key.toLowerCase(), press = heldKeys.get(key);
     if (!press) return;
@@ -1302,11 +1879,17 @@
         (key === config.keys.ok || key === config.keys.think) && !press.long && shortcutContext(press)) signal(key, false);
   }, true);
   document.addEventListener('focusin', event => { if (event.composedPath().some(typingAt)) cancelShortcuts(); }, true);
+  // Spellspeed's own duel view: the keys act on the DuelingBook card it shows under the pointer.
+  document.addEventListener('dblite-own-hover', event => { hoveredNode = event.detail?.node || null; });
+  // The hover lifts below (field, hand, piles) are for DuelingBook's own cards: over Spellspeed's own view they have nothing to lift,
+  // and each one read the page's layout (visible(), pendingSelection()) on every card the pointer crossed (fb4-hover trace, 2026-11-28:
+  // 34 forced layouts in one hand sweep, before the frame).
+  const overOwnView = node => !!node?.closest?.('.dblite-own');
 
   const fieldHoverCards = new Set();
   function syncFieldHover() {
     const current = new Set();
-    if ((config.animations && config.cardMotion) && window.duel_active && !document.hidden && !conflict() && !gesture && !window.stopQueue && !window.actionsQueue?.length && !pendingSelection()) {
+    if ((config.animations && config.cardMotion) && config.lively && rules.duelOn() && !document.hidden && !conflict() && !gesture && !window.stopQueue && !window.actionsQueue?.length && !pendingSelection()) {
       for (const p of [window.player1, window.player2]) if (p) {
         for (const key of ['m1','m2','m3','m4','m5','s1','s2','s3','s4','s5','fieldSpell']) {
           const card=p[key], node=card?.[0];
@@ -1318,12 +1901,25 @@
     for (const node of fieldHoverCards) if (!current.has(node)) node.classList.toggle('dblite-field-card', false);
     fieldHoverCards.clear();for (const node of current) {node.classList.toggle('dblite-field-card', true);fieldHoverCards.add(node);}
   }
-  document.addEventListener('mouseover', syncFieldHover, true);
+  document.addEventListener('mouseover', event => { if (rules.skipInput(event) || overOwnView(event.target)) return; syncFieldHover(event); }, true);
   function lowerHand() {
     raisedHand?.classList.toggle('dblite-hand-raised', false); raisedHand = null;
   }
+  // Phone hand lift (handLift above): your hand cards get the class as soon as DuelingBook appends a drawn or returned
+  // card to the hand container, so a card flies straight to the lifted row; the tick catches anything else.
+  function syncHandLift() {
+    const on = handLift > 0 && document.documentElement.classList.contains('dblite-adaptive') && /^duel/.test(window.currentLabel || '');
+    const cards = new Set(on ? (window.player1?.hand_arr || []).map(card => card?.[0]).filter(node => node?.isConnected && node.classList.contains('card')) : []);
+    for (const node of liftedHand) if (!cards.has(node)) { node.classList.toggle('dblite-hand-lift', false); liftedHand.delete(node); }
+    for (const node of cards) if (!liftedHand.has(node)) { node.classList.toggle('dblite-hand-lift', true); liftedHand.add(node); }
+    const container = on ? document.querySelector('#duel_content .cards') : null;
+    if (container !== liftObserved) {
+      liftObserver?.disconnect(); liftObserved = container;
+      if (container) { liftObserver ||= new MutationObserver(() => syncHandLift()); liftObserver.observe(container, { childList: true }); }
+    }
+  }
   function syncHandHover() {
-    const cards = config.handHover && window.duel_active && window.duelist && !window.replay && !conflict() ?
+    const cards = config.handHover && rules.duelOn() && window.duelist && !window.replay && !conflict() ?
       (window.player1?.hand_arr || []).filter(card => card[0]?.isConnected && card.data('controller') === window.player1 &&
         !card.data('fake_card') && !card.hasClass('xyzmaterial') && card[0].closest('#field,#duel_content .cards') && !card[0].closest('#view')).map(card => card[0]) : [];
     const current = new Set(cards);
@@ -1331,7 +1927,7 @@
     for (const node of cards) if (!handCards.has(node)) { node.classList.toggle('dblite-hand-card', true); handCards.add(node); }
     if (raisedHand && (!current.has(raisedHand) || !canDrag() || gesture || pendingSelection() || workbench?.busy())) lowerHand();
   }
-  document.addEventListener('mouseover', event => {
+  document.addEventListener('mouseover', event => { if (rules.skipInput(event) || overOwnView(event.target)) return;
     const node = event.target.closest?.('.dblite-fan-card,.card');
     if (node === hoveredNode) return;
     hoveredNode = node; lowerHand(); syncHandHover();
@@ -1340,10 +1936,10 @@
       raisedHand = node; node.classList.toggle('dblite-hand-raised', true);
     }
   }, true);
-  document.addEventListener('mouseout', event => {
+  document.addEventListener('mouseout', event => { if (rules.skipInput(event)) return;
     if (hoveredNode && !hoveredNode.contains(event.relatedTarget)) { hoveredNode = null; lowerHand(); }
   }, true);
-  document.addEventListener('mousedown', () => { cancelShortcuts(); lowerHand(); clearPileHover(); }, true);
+  document.addEventListener('mousedown', event => { if (rules.skipInput(event)) return; cancelShortcuts(); lowerHand(); clearPileHover(); }, true);
   window.addEventListener('blur', () => { cancelShortcuts(); hoveredNode = null; lowerHand(); clearPileHover(); });
   document.addEventListener('visibilitychange', () => { if (document.hidden) { cancelShortcuts(); hoveredNode = null; lowerHand(); clearPileHover(); } });
 
@@ -1375,8 +1971,8 @@
       node.classList.toggle('dblite-pile-raised', key === hoveredPile);
     }
   }
-  document.addEventListener('mouseover', event => { hoveredPile = pileAt(event.target); syncPileHover(); }, true);
-  document.addEventListener('mouseout', event => { hoveredPile = pileAt(event.relatedTarget); syncPileHover(); }, true);
+  document.addEventListener('mouseover', event => { if (rules.skipInput(event) || overOwnView(event.target)) return; hoveredPile = pileAt(event.target); syncPileHover(); }, true);
+  document.addEventListener('mouseout', event => { if (rules.skipInput(event) || overOwnView(event.target) && overOwnView(event.relatedTarget)) return; hoveredPile = pileAt(event.relatedTarget); syncPileHover(); }, true);
   window.addEventListener('resize', clearPileHover);
 
   // Measurements are reused until something that can move the box changes. Briefly showing a
@@ -1438,6 +2034,9 @@
   function targets(card) {
     const p = window.player1, result = [], info = cardInfo(card);
     const count = window.duel_links || window.speed || window.rush ? 3 : 5;
+    // DuelingBook offers Attach only while you control an Xyz Monster; the dropped card itself does not count.
+    const anyXyz = [...Array.from({ length: 5 }, (_, i) => p[`m${i + 1}`]), window.linkLeft, window.linkRight]
+      .some(item => item && item.data?.('controller') === p && !same(item, card) && item.data('cardfront')?.data('monster_color') === 'Xyz');
     function add(id, kind, occupant, zone = false) {
       const node = document.getElementById(id), rect = dropRect(node, kind);
       const front = occupant?.data?.('cardfront');
@@ -1445,7 +2044,7 @@
         occupant.data?.('controller') === p && !occupant.data('face_down') &&
         !occupant.data('fake_card') && !!front && front.data('monster_color') !== 'Token';
       if (rect) result.push({ node, rect, kind, occupant, occupied: !!occupant, zone,
-        overlayEligible, xyz: front?.data('monster_color') === 'Xyz' });
+        overlayEligible, anyXyz, xyz: front?.data('monster_color') === 'Xyz' });
     }
     for (let i = 1; i <= count; i++) {
       add(`m${i}_select`, 'monster', p[`m${i}`], true);
@@ -1463,7 +2062,7 @@
     const field = document.getElementById('field');
     if (field && Number.isFinite(p.handY)) {
       const marker = document.createElement('div');
-      marker.style.cssText = `position:absolute;left:280px;top:${p.handY - 45}px;width:470px;height:90px;pointer-events:none;visibility:hidden`;
+      marker.style.cssText = `position:absolute;left:280px;top:${p.handY - 45 - (liftedHand.size ? handLift : 0)}px;width:470px;height:90px;pointer-events:none;visibility:hidden`;
       field.appendChild(marker);
       const rect = marker.getBoundingClientRect(); marker.remove();
       if (rect.width) {
@@ -1505,11 +2104,11 @@
     const action = rules.dropAction(cardInfo(g.card), target, shift, g.actions, config.normalSummon && ctrl, alt);
     // Banish returns a card to its owner. Do not strand a borrowed card in the
     // opponent's pile, or improvise a move that the native menu doesn't offer.
-    if (action === 'Attach' && needsBanish(g.source) &&
-        (!g.actions.includes('Banish') || g.card.data('owner') !== window.player1)) return null;
+    if (action === 'Attach' && !attachAllowed(g)) return null;
     return action;
   }
-  function needsBanish(source) { return ['field', 'hand_arr', 'main_arr'].includes(source); }
+  function needsBanish(source) { return ['field', 'hand_arr', 'main_arr', 'extra_arr'].includes(source); }
+  function attachAllowed(g) { return !needsBanish(g.source) || g.actions.includes('Banish') && g.card.data('owner') === window.player1; }
   function drawTargets(g, shift, ctrl, alt) {
     g.shift = !!shift; g.ctrl = !!ctrl; g.alt = !!alt;
     for (const target of g.targets) {
@@ -1519,10 +2118,10 @@
       target.marker.textContent = ({ 'Set ST': 'Set face-down', 'To ST': 'Place face-up',
         'Activate ST': 'Activate', 'To ED FU': 'Extra Deck face-up', 'Set monster': 'Set face-down',
         'To T Deck': 'Top of Deck', 'To B Deck': 'Bottom of Deck', 'Draw card': 'Draw 1',
-        'Detach': 'Detach to GY', 'Reveal': 'Reveal to opponent', 'Attack': 'Declare attack', 'Attack directly': 'Direct attack' })[action] || action || '';
+        'Detach': 'Detach to GY', 'OL ATK': 'Xyz Summon', 'OL DEF': 'Xyz Summon · DEF', 'Overlay': 'Overlay on top', 'Reveal': 'Reveal to opponent', 'Attack': 'Declare attack', 'Attack directly': 'Direct attack' })[action] || action || '';
       if (action && target.kind === 'opponentZone') target.marker.textContent = /^SS /.test(action) ? `Opponent’s field${action === 'SS DEF' ? ' · DEF' : ''}` : 'Change control';
       if (action === 'Attach' && needsBanish(g.source)) target.marker.textContent = 'Attach via banish';
-      if (action && choices.length > 1) target.marker.textContent = ['spell', 'field'].includes(target.kind) ? 'Place…' : 'Summon…';
+      if (action && choices.length > 1) target.marker.textContent = target.occupied ? 'Attach or Overlay…' : ['spell', 'field'].includes(target.kind) ? 'Place…' : 'Summon…';
       target.marker.dataset.label = target.marker.textContent;
       const label = document.createElement('span'); label.className = 'dblite-drop-label'; label.textContent = target.marker.textContent;
       target.marker.replaceChildren(label);
@@ -1531,20 +2130,30 @@
   // User, 2026-10-29: the position wheel suits laid-back mouse play; off, a drop plays at once and Shift, Ctrl and Alt
   // choose (keyboard play). A button beside Find a card and a key (W) switch between the two, saved like the settings.
   let wheelNote = null;
+  // Playtest W1: "Shift, Ctrl, Alt choose" did not say which key does what. Only the switched-on modifiers are named.
+  function directNote() {
+    const keys = [config.dragDefense && 'Shift: Defense', config.normalSummon && 'Ctrl: Normal Summon', config.dragSet && 'Alt: Set'].filter(Boolean);
+    return `Direct: a drop Special Summons in Attack${keys.length ? ` · ${keys.join(' · ')}` : ''}`;
+  }
   function toggleWheel() {
     const on = !config.dropWheel;
     config = { ...config, dropWheel: on };
     window.postMessage({ type: 'DBLITE_QUICK', dropWheel: on }, location.origin);
     wheelNote?.remove();
     const note = wheelNote = document.createElement('div'); note.className = 'dblite-quick-note'; note.setAttribute('role', 'status');
-    note.textContent = on ? 'Position wheel on: a drop on an empty zone asks how to play the card' : 'Position wheel off: drops play at once (Shift, Ctrl, Alt choose)';
+    note.textContent = on ? 'Position wheel on: a drop on an empty zone asks how to play the card' : directNote();
     document.body.append(note); setTimeout(() => { if (wheelNote === note) { note.remove(); wheelNote = null; } }, 1800);
   }
   // Touch has no Shift / Ctrl / Alt, so a drop on an empty monster zone asks for the position.
   // The position wheel's choices for a drop on an empty zone: always for touch (no Shift / Ctrl / Alt), and with a
   // mouse when the Position wheel setting is on and no modifier key (keys: the drop's) picks the move directly.
   function summonChoices(g, target, keys) {
-    if (target.occupied || !(g.touch || config.dropWheel && !keys?.shift && !keys?.ctrl && !keys?.alt)) return [];
+    // A drop on an Xyz Monster asks Attach or Overlay (user, 2026-11-13), with the wheel on or off;
+    // Shift (when switched on) still picks directly: Attach for a field card, Overlay in DEF from the Extra Deck.
+    // A choice made on the wheel stays valid while it is still possible (all), even if the other way went.
+    if (target.occupied) return keys?.shift && config.dragDefense ? [] :
+      rules.hostChoices(cardInfo(g.card), target, g.actions, !keys).filter(([action]) => action !== 'Attach' || attachAllowed(g));
+    if (!(g.touch || config.dropWheel && !keys?.shift && !keys?.ctrl && !keys?.alt)) return [];
     const info = cardInfo(g.card), offered = ([action]) => g.actions.includes(action);
     if (info.onField) return [];
     if (['monster', 'opponentZone'].includes(target.kind)) {
@@ -1553,8 +2162,8 @@
       return [['SS ATK', 'SS Attack'], ['Normal Summon', 'Normal'], ['SS DEF', 'SS Defense'], ['Set monster', 'Set']].filter(([action]) =>
         offered([action]) && !(action === 'SS DEF' && info.link) && (info.hand && target.kind === 'monster' || !['Normal Summon', 'Set monster'].includes(action)));
     }
-    // Spells and Traps: activate, Set or place face-up (a Pendulum monster from the Extra Deck only goes face-up).
-    if (target.kind === 'spell' && !((info.viewedExtra || info.faceUpExtraPendulum) && info.monster))
+    // Spells and Traps: activate, Set or place face-up (a monster from the Extra Deck, the Deck or banished only goes face-up).
+    if (target.kind === 'spell' && !((info.viewedExtra || info.faceUpExtraPendulum || info.viewedDeck || info.faceUpBanished) && info.monster))
       return (info.trap ? [['Set ST', 'Set'], ['Activate ST', 'Activate'], ['To ST', 'Face-up']] : [['Activate ST', 'Activate'], ['Set ST', 'Set'], ['To ST', 'Face-up']]).filter(offered);
     if (target.kind === 'field' && info.fieldSpell) return [['Activate Field Spell', 'Activate'], ['Set Field Spell', 'Set']].filter(offered);
     return [];
@@ -1617,10 +2226,10 @@
     const r = target.rect;
     // The card viewer steps aside while the position is chosen (it covers the field).
     document.documentElement.classList.toggle('dblite-wheel-open', true);
-    const wheel = ringWheel({ className: 'dblite-position-wheel', label: ['spell', 'field'].includes(target.kind) ? 'How to place it' : 'Summon position', x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2,
+    const wheel = ringWheel({ className: 'dblite-position-wheel', label: target.occupied ? 'Attach or Overlay' : ['spell', 'field'].includes(target.kind) ? 'How to place it' : 'Summon position', x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2,
       outer: choices.length > 2 ? 92 : 78, inner: 30,
       onClose: () => { document.documentElement.classList.toggle('dblite-wheel-open', false); if (positionWheel?.close === wheel.close) positionWheel = null; },
-      items: choices.map(([action, label]) => ({ label, action, title: label, run: () => {
+      items: choices.map(([action, label, sub]) => ({ label, sub, action, title: sub ? `${label} (${sub})` : label, run: () => {
         // A card taken from a viewer: the viewer closes once the summon is sent.
         const fromViewer = !!g.focusTarget?.closest?.('.dblite-fan,#view');
         try { dropWhenIdle(g, () => { executeDrop(g, target, false, false, false, pointerX, action); if (fromViewer) setTimeout(() => workbench?.closeViewer?.(), 0); }); }
@@ -1628,8 +2237,8 @@
       } })) });
     positionWheel = { ...wheel, duelId: g.duelId };
   }
-  document.addEventListener('mousedown', event => { if (positionWheel && !event.target.closest?.('.dblite-position-wheel')) closePositionWheel(); }, true);
-  document.addEventListener('keydown', event => { if (event.key === 'Escape' && positionWheel) { event.preventDefault(); event.stopImmediatePropagation(); closePositionWheel(); } }, true);
+  document.addEventListener('mousedown', event => { if (rules.skipInput(event)) return; if (positionWheel && !event.target.closest?.('.dblite-position-wheel')) closePositionWheel(); }, true);
+  document.addEventListener('keydown', event => { if (rules.skipInput(event)) return; if (event.key === 'Escape' && positionWheel) { event.preventDefault(); event.stopImmediatePropagation(); closePositionWheel(); } }, true);
   window.addEventListener('blur', closePositionWheel);
   function beginDrag(g, event) {
     if (!canGrab() || !dragSourceUnchanged(g) || pendingSelection()) return false;
@@ -1681,6 +2290,7 @@
   }
   function cleanDrag() {
     clearTimeout(clickDropTimer);
+    if (gesture?.insertionFrame != null) cancelAnimationFrame(gesture.insertionFrame);
     if (gesture?.active) {
       suppressClickUntil = Date.now() + 350;
       // A key pressed during a mouse drag can activate :focus-visible on the
@@ -1723,7 +2333,7 @@
     const job = pendingAttach;
     if (!job) { clearAttach(); return; }
     try {
-      if (!config.drag || !window.duel_active || !window.duelist || window.replay ||
+      if (!config.drag || !rules.duelOn() || !window.duelist || window.replay ||
           window.automatic || window.tag_duel || window.paused || conflict() || document.hidden ||
           window.duelId !== job.duelId || window.player1 !== job.player ||
           Date.now() >= job.deadline || pendingSelection() ||
@@ -1735,7 +2345,7 @@
       const occupant = job.player[job.targetNode.id.replace('_select', '')] || (job.targetNode.id === 'link_left_select' ? window.linkLeft : window.linkRight);
       const front = occupant?.data('cardfront');
       const target = job.targetNode.isConnected && { occupant, xyz: front?.data('monster_color') === 'Xyz', overlayEligible: !!occupant && occupant.data('controller') === job.player && !occupant.data('face_down') && !occupant.data('fake_card') && !!front && front.data('monster_color') !== 'Token' };
-      if (!target?.overlayEligible || !target.xyz || !same(target.occupant, job.host) ||
+      if (!target?.overlayEligible || target.xyz !== job.xyz || !same(target.occupant, job.host) ||
           job.host.data('id') !== job.hostId) { cancelAttach(); return; }
       const source = dragSource(job.card);
       if (source !== 'banished_arr') {
@@ -1760,7 +2370,7 @@
   function banishThenAttach(g, target) {
     if (typeof window.cardMenuClicked !== 'function') return;
     pendingAttach = { card: g.card, cardId: g.card.data('id'), source: g.source,
-      host: target.occupant, hostId: target.occupant.data('id'), targetNode: target.node,
+      host: target.occupant, hostId: target.occupant.data('id'), targetNode: target.node, xyz: !!target.xyz,
       duelId: g.duelId, player: window.player1, deadline: Date.now() + 10000 };
     announce('Banishing, then attaching… Escape cancels.');
     try {
@@ -1855,16 +2465,38 @@
     for (let i = 1; i <= (window.speed || window.rush ? 3 : 5); i++) {
       const node = document.getElementById('m' + i + '_select');
       if (window.player1?.['m' + i] || !node) continue;
-      const rect = dropRect(node, 'monster'); if (rect) out.push({node, rect});
+      const rect = dropRect(node, 'monster'); if (rect) out.push({ node, rect });
     }
     return out;
   }
   function cancelToken() {
     if (tokenGesture?.active) suppressClickUntil = Date.now() + 350;
+    if (tokenGesture?.frame != null) cancelAnimationFrame(tokenGesture.frame);
     tokenGesture?.layer?.remove(); tokenGesture = null;
     document.documentElement.classList.toggle('dblite-dragging', false);
   }
-  document.addEventListener('mousedown', event => {
+  const insideToken = (rect, point) => point.clientX >= rect.left && point.clientX <= rect.right &&
+    point.clientY >= rect.top && point.clientY <= rect.bottom;
+  function paintToken(g) {
+    g.frame = null;
+    if (tokenGesture !== g || document.hidden) return;
+    const targets = tokenTargets(), selected = targets.findLast(target => insideToken(target.rect, g.pointer));
+    for (const { node, rect } of targets) {
+      let marker = g.markers.get(node);
+      if (!marker) {
+        marker = document.createElement('div'); marker.className = 'dblite-drop'; marker.dataset.label = 'Summon token';
+        const label = document.createElement('span'); label.className = 'dblite-drop-label'; label.textContent = 'Summon token';
+        marker.append(label); g.layer.append(marker); g.markers.set(node, marker);
+      }
+      if (marker.hidden) marker.hidden = false;
+      marker.classList.toggle('dblite-selected', node === selected?.node);
+      const style = { left: rect.left + 'px', top: rect.top + 'px', width: rect.width + 'px', height: rect.height + 'px' };
+      for (const [key, value] of Object.entries(style)) if (marker.style[key] !== value) marker.style[key] = value;
+    }
+    const available = new Set(targets.map(target => target.node));
+    for (const [node, marker] of g.markers) if (!available.has(node) && !marker.hidden) marker.hidden = true;
+  }
+  document.addEventListener('mousedown', event => { if (rules.skipInput(event)) return;
     const button = event.target.closest?.('#duel .token_btn');
     if (!button || event.button !== 0 || !tokenReady() || !visible(button)) return;
     // Native tokenDownE opens its picker after a long press. A drag must not
@@ -1874,7 +2506,9 @@
   }, true);
   // Cancel only the browser menu. Capture also covers panels whose own handlers
   // stop bubbling; native and DBETTER right-click actions still receive the event.
-  document.addEventListener('contextmenu', event => {
+  // An event another extension (DBuddy) already handled is left alone. Spellspeed's right-click actions further on
+  // still take this one: rules.skipInput counts only what was prevented before Spellspeed saw it.
+  document.addEventListener('contextmenu', event => { if (rules.skipInput(event)) return;
     // Synthetic touch dispatch cannot open a browser menu. Its cancellation is
     // reserved for action handlers so the touch adapter can detect a handled tap.
     if (event.dbetterTouch) return;
@@ -1885,48 +2519,48 @@
   }, true);
   // A right-click on anything but a card or a pile closes DuelingBook's own viewer, like its red × and Escape
   // (user, 2026-11-04). Picking and choosing viewers stay open.
-  document.addEventListener('contextmenu', event => {
-    if (event.dbetterTouch || event.button !== 2 || gesture || !window.duel_active || !window.viewing || /Picking|Choosing|shuffle/i.test(window.viewing) ||
+  document.addEventListener('contextmenu', event => { if (rules.skipInput(event)) return;
+    if (event.dbetterTouch || event.button !== 2 || gesture || !rules.duelOn() || !window.viewing || /Picking|Choosing|shuffle/i.test(window.viewing) ||
         !visible(document.getElementById('view')) || !visible(document.querySelector('#view .exit_btn')) || typeof window.exitViewing !== 'function') return;
     if (event.target.closest?.('.card,#card_menu,.dblite-menu,.dblite-fan,.dblite-panel,#deck_hidden,#extra_hidden,#grave_hidden,#banished_hidden,input,textarea,select,.chat,#chats,#duel_log')) return;
     event.preventDefault(); window.exitViewing(event);
   });
-  document.addEventListener('contextmenu', event => {
+  document.addEventListener('contextmenu', event => { if (rules.skipInput(event)) return;
     const button = event.target.closest?.('#duel .token_btn');
     if (!button || !canPlay() || !visible(button)) return;
     event.preventDefault(); event.stopImmediatePropagation(); cancelToken(); window.showTokens?.();
   }, true);
-  document.addEventListener('dblclick', event => {
+  document.addEventListener('dblclick', event => { if (rules.skipInput(event)) return;
     if (!config.drag || !event.target.closest?.('#duel .token_btn')) return;
     event.preventDefault(); event.stopImmediatePropagation();
   }, true);
-  document.addEventListener('mousemove', event => {
+  document.addEventListener('mousemove', event => { if (rules.skipInput(event)) return;
     const g = tokenGesture; if (!g) return;
     if (!(event.buttons & 1) || !tokenReady() || g.player !== window.player1 || g.duel !== window.duelId) { cancelToken(); return; }
     if (!g.active && Math.hypot(event.clientX - g.x, event.clientY - g.y) < 8) return;
     event.preventDefault(); event.stopImmediatePropagation();
-    if (!g.active) { g.active = true; g.layer = document.createElement('div'); g.layer.className = 'dblite-token-drag'; document.body.append(g.layer); document.documentElement.classList.toggle('dblite-dragging', true); }
-    g.layer.replaceChildren(); g.target = null;
-    for (const target of tokenTargets()) {
-      const r = target.rect, selected = event.clientX >= r.left && event.clientX <= r.right && event.clientY >= r.top && event.clientY <= r.bottom;
-      const marker = document.createElement('div'); marker.className = 'dblite-drop' + (selected ? ' dblite-selected' : ''); marker.textContent = 'Summon token'; marker.dataset.label = 'Summon token';
-      const label = document.createElement('span'); label.className = 'dblite-drop-label'; label.textContent = marker.textContent; marker.replaceChildren(label);
-      Object.assign(marker.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' }); g.layer.append(marker);
-      if (selected) g.target = target.node;
+    if (!g.active) {
+      g.active = true; g.layer = document.createElement('div'); g.layer.className = 'dblite-token-drag';
+      g.markers = new Map(); document.body.append(g.layer); document.documentElement.classList.toggle('dblite-dragging', true);
     }
+    g.pointer = { clientX: event.clientX, clientY: event.clientY };
+    // Keep the last move's empty zones for a release that arrives before paint.
+    g.occupied = (window.player1.m1 ? 1 : 0) | (window.player1.m2 ? 2 : 0) | (window.player1.m3 ? 4 : 0) |
+      (window.player1.m4 ? 8 : 0) | (window.player1.m5 ? 16 : 0);
+    if (g.frame == null) g.frame = requestAnimationFrame(() => { if (window.document) paintToken(g); });
   }, true);
-  window.addEventListener('mouseup', event => {
+  window.addEventListener('mouseup', event => { if (rules.skipInput(event)) return;
     const g = tokenGesture; if (!g || event.button !== 0) return;
     cancelToken(); if (!g.active) return;
     event.preventDefault(); event.stopImmediatePropagation();
-    const target = tokenTargets().find(t => t.node === g.target && event.clientX >= t.rect.left && event.clientX <= t.rect.right && event.clientY >= t.rect.top && event.clientY <= t.rect.bottom);
-    if (!target || !tokenReady() || g.player !== window.player1 || g.duel !== window.duelId) return;
+    const target = tokenTargets().findLast(t => !(g.occupied & (1 << (Number(t.node.id[1]) - 1))) && insideToken(t.rect, g.pointer));
+    if (!target || !insideToken(target.rect, event) || !tokenReady() || g.player !== window.player1 || g.duel !== window.duelId) return;
     const previous = { card: window.summoning_card, play: window.summoning_play, temp: g.player.temp_arr };
     try { window.summoning_card = new window.Card(); window.summoning_play = 'Summon token'; g.player.temp_arr = []; window.awaiting_token = true; window.chooseZone.call(target.node); }
     catch (error) { window.awaiting_token = false; announce('Token summon unavailable. Use the token button.'); }
     finally { window.summoning_card = previous.card; window.summoning_play = previous.play; g.player.temp_arr = previous.temp; }
   }, true);
-  document.addEventListener('keydown', event => { if (event.key === 'Escape' && tokenGesture) { event.preventDefault(); event.stopImmediatePropagation(); cancelToken(); } }, true);
+  document.addEventListener('keydown', event => { if (rules.skipInput(event)) return; if (event.key === 'Escape' && tokenGesture) { event.preventDefault(); event.stopImmediatePropagation(); cancelToken(); } }, true);
   window.addEventListener('blur', cancelToken);
   document.addEventListener('visibilitychange', () => { if (document.hidden) cancelToken(); });
 
@@ -1936,14 +2570,20 @@
   // picked up is a double-click (declare). While a card is picked up the fan is click-through,
   // so a late second click on the card lands on the board: it is recognised by position.
   const pointIn = (node, event) => { const r = node?.getBoundingClientRect?.(); return !!r?.width && event.clientX >= r.left && event.clientX <= r.right && event.clientY >= r.top && event.clientY <= r.bottom; };
+  // Cancel without consuming middle-click, including an already-prevented press.
+  for (const type of ['pointerdown', 'mousedown']) window.addEventListener(type, event => {
+    if (event.button === 1 && (gesture?.sticky || gesture?.armed)) cleanDrag();
+  }, true);
   const onCard = (g, event) => g.focusTarget?.contains(event.target) || pointIn(g.focusTarget, event);
-  document.addEventListener('mousedown', event => {
+  document.addEventListener('mousedown', event => { if (rules.skipInput(event)) return;
     const g = gesture;
     if (g?.armed) {
       if (event.button === 0 && onCard(g, event)) { clearTimeout(clickDropTimer); gesture = null; return; } // the native double-click follows
       if (event.button !== 0 || !pickUp(g, event)) { cleanDrag(); return; }
     }
     if (!g?.sticky) return;
+    // DBuddy's Extra card actions own Alt/Ctrl+click: such a click drops the picked-up card and goes to DBuddy.
+    if (dbuddyModifiedClick(event)) { cleanDrag(); return; }
     event.preventDefault(); event.stopImmediatePropagation();
     if (event.button === 0 && Date.now() - g.stickyAt < 300 && onCard(g, event)) {
       cleanDrag(); suppressClickUntil = Date.now() + 450;
@@ -1959,8 +2599,11 @@
     try { dropWhenIdle(g, () => executeDrop(g, target, ...keys)); }
     catch (error) { announce('Move unavailable. Use the card menu.'); console.warn('Spellspeed:', error); }
   }, true);
-  document.addEventListener('contextmenu', event => { if (gesture?.sticky) { event.preventDefault(); event.stopImmediatePropagation(); cleanDrag(); } }, true);
-  document.addEventListener('mousedown', event => {
+  document.addEventListener('contextmenu', event => { if (rules.skipInput(event)) return; if (gesture?.sticky) { event.preventDefault(); event.stopImmediatePropagation(); cleanDrag(); } }, true);
+  // DBuddy's Extra card actions take Alt+click on one of your field cards (move it) and Ctrl+click (repeat the last menu
+  // choice): while they are on, such a click neither picks the card up nor double-clicks it.
+  const dbuddyModifiedClick = event => !event.shiftKey && (event.altKey || event.ctrlKey || event.metaKey) && rules.dbuddy().tools.has('extraActions');
+  document.addEventListener('mousedown', event => { if (rules.skipInput(event) || dbuddyModifiedClick(event)) return;
     if (workbench?.busy()) return;
     if (pendingAttach) { cancelAttach(); return; }
     if (!config.drag || event.button !== 0 || !canGrab() || pendingSelection() ||
@@ -1981,7 +2624,7 @@
     if (source === 'material') { candidate.host = materialHost(card); candidate.hostId = candidate.host?.data('id'); candidate.materialView = window.viewing; }
     if (dragSourceUnchanged(candidate)) gesture = candidate;
   }, true);
-  document.addEventListener('mousemove', event => {
+  document.addEventListener('mousemove', event => { if (rules.skipInput(event)) return;
     if (!gesture) return;
     const g = gesture;
     if (g.armed) {
@@ -2005,7 +2648,7 @@
       duelTools?.markInsertion(g, event.clientX, selected);
     } catch (error) { cleanDrag(); console.warn('Spellspeed drag:', error); }
   }, true);
-  window.addEventListener('mouseup', event => {
+  window.addEventListener('mouseup', event => { if (rules.skipInput(event)) return;
     if (!gesture || event.button !== 0) return;
     const g = gesture;
     let target;
@@ -2023,10 +2666,11 @@
     }
   }, true);
   for (const type of ['click', 'dblclick']) document.addEventListener(type, event => {
+    if (rules.skipInput(event)) return;
     if (Date.now() < suppressClickUntil && !event.target.closest?.('.dblite-position-wheel')) { event.preventDefault(); event.stopImmediatePropagation(); return; }
   }, true);
-  document.addEventListener('dragstart', event => { if (gesture) event.preventDefault(); }, true);
-  document.addEventListener('keydown', event => {
+  document.addEventListener('dragstart', event => { if (rules.skipInput(event)) return; if (gesture) event.preventDefault(); }, true);
+  document.addEventListener('keydown', event => { if (rules.skipInput(event)) return;
     if (event.target.closest?.('.dblite-card-search')) return;
     if (workbench?.allowsChat(event.target)) return;
     if (event.composedPath().some(node => node.localName === 'replay-scout')) return;
@@ -2049,7 +2693,7 @@
     if (event.key === 'Escape' && workbench?.escape(event.composedPath().some(typingAt))) {
       event.preventDefault(); event.stopImmediatePropagation(); return;
     }
-    if (event.key === 'Escape' && !event.repeat && !event.composedPath().some(typingAt) && window.duel_active && window.viewing &&
+    if (event.key === 'Escape' && !event.repeat && !event.composedPath().some(typingAt) && rules.duelOn() && window.viewing &&
         !/Picking|Choosing|shuffle/i.test(window.viewing) &&
         visible(document.getElementById('view')) &&
         visible(document.querySelector('#view .exit_btn')) && typeof window.exitViewing === 'function') {
@@ -2057,7 +2701,7 @@
       window.exitViewing(event); return;
     }
   }, true);
-  document.addEventListener('keyup', event => {
+  document.addEventListener('keyup', event => { if (rules.skipInput(event)) return;
     if (!gesture?.active) return;
     if (['Shift', 'Control', 'Alt'].includes(event.key)) drawTargets(gesture, event.shiftKey, event.ctrlKey, event.altKey);
     event.stopImmediatePropagation();
@@ -2067,7 +2711,7 @@
   window.addEventListener('resize', cleanDrag);
   document.addEventListener('visibilitychange', () => { if (document.hidden) { cleanDrag(); cancelAttach(); } });
 
-  document.addEventListener('dblclick', event => {
+  document.addEventListener('dblclick', event => { if (rules.skipInput(event) || dbuddyModifiedClick(event)) return;
     if (workbench?.busy()) return;
     if (pendingAttach || (!config.doubleClick && !config.declare) || !canPlay() || pendingSelection() ||
         Date.now() < suppressClickUntil || gesture?.active ||
@@ -2111,8 +2755,36 @@
     } catch (error) { announce('Action unavailable. Use the card menu.'); console.warn('Spellspeed:', error); }
   }
 
+  let openingDraw = false;
+  // Lively duel motion: DuelingBook's card moves sped up with smooth easing.
   function nativeMotionEnabled() {
-    return (config.animations && config.cardMotion) && window.duel_active && !window.resetting && !conflict();
+    return (config.animations && config.cardMotion) && config.lively && rules.duelOn() && !window.resetting && !conflict();
+  }
+  // Steady card moves: live duels only, never in replays or with reduced motion.
+  function steadyMotionEnabled() {
+    return config.steadyMotion && config.animations && config.cardMotion && rules.duelOn() && !window.resetting && !conflict() &&
+      !window.replay && !reducedMotion?.matches && !/^(rps|tp)_/.test(window.currentLabel || '');
+  }
+  // A card's trip keeps DuelingBook's duration unless its distance would pass the speed cap; the ease gets soft ends.
+  function steadyTween(target, duration, vars) {
+    if (!vars || typeof vars !== 'object' || !(duration > .04) || vars.repeat || vars.yoyo || vars.bezier || vars.onUpdate) return null;
+    const node = target?.nodeType === 1 ? target : target?.length === 1 ? target[0] : null;
+    if (!node?.classList?.contains('card') || !motionTargets(node)) return null;
+    const values = vars.css && typeof vars.css === 'object' ? vars.css : vars;
+    if (!('left' in values) && !('top' in values)) return null;
+    const style = getComputedStyle(node), from = { left: parseFloat(style.left) || 0, top: parseFloat(style.top) || 0 };
+    const to = { left: 'left' in values ? Number(values.left) : from.left, top: 'top' in values ? Number(values.top) : from.top };
+    const distance = Math.hypot(to.left - from.left, to.top - from.top);
+    if (!Number.isFinite(distance)) return null;
+    return { duration: Math.max(duration, distance / (1 - steadyEdge) / steadyPeak), vars: { ...vars, ease: steadyEase } };
+  }
+  // Spellspeed's soft duel effects (summon rings, die and coin), apart from the motion preset (user, 2026-11-18).
+  function softEffectsEnabled() {
+    return config.animations && config.softEffects && rules.duelOn() && !window.resetting && !conflict();
+  }
+  // DuelingBook+ effects: DuelingBook's own spiral, spark and shine, gentler (user, 2026-11-18).
+  function refinedEffectsEnabled() {
+    return config.animations && config.refinedEffects && !config.softEffects && rules.duelOn() && !window.resetting && !conflict();
   }
   function clearChance() {
     if (!chanceView) return;
@@ -2163,7 +2835,7 @@
     native.classList.toggle('dblite-chance-native', true);observer.observe(native,{attributes:true,attributeFilter:['style']});positionChance();
   }
   function chanceEffects() {
-    const enabled=(config.animations && config.cardMotion) && window.duel_active && !window.resetting && !window.paused && !conflict();
+    const enabled=config.animations && config.softEffects && rules.duelOn() && !window.resetting && !window.paused && !conflict();
     if (chanceView && (!enabled || document.hidden || chanceView.duelId!==window.duelId || !visible(chanceView.native.parentElement) || chanceView.native.style.display==='none')) clearChance();
     for (const [name,kind] of [['dieRoll','die'],['coinFlip','coin']]) {
       const original=window[name];
@@ -2173,13 +2845,13 @@
         if (window.DBETTERRebuilding) return original.call(this,player,data,...rest);
         const result=data?.result, native=document.getElementById(kind);
         const valid=kind==='die'?Number.isInteger(Number(result)) && Number(result)>=1 && Number(result)<=6:['heads','tails'].includes(result);
-        const active=(config.animations && config.cardMotion) && window.duel_active && !window.resetting && !window.paused && !document.hidden && !conflict() && native && valid;
+        const active=config.animations && config.softEffects && rules.duelOn() && !window.resetting && !window.paused && !document.hidden && !conflict() && native && valid;
         const returned=original.call(this,player,data,...rest);
         // Native timers/tweens still log the server result and complete its queue.
         if (active && native.style.display!=='none') showChance(kind,player,kind==='die'?Number(result):result,native);
         return returned;
       };
-      rules.markHook(wrapped, original); wrappers.set(name,wrapped);window[name]=wrapped;
+      rules.markHook(wrapped, original); wrappers.set(name,wrapped);Reflect.set(window, name, wrapped);
     }
   }
   for (const eventName of ['mousedown', 'click', 'dblclick']) document.addEventListener(eventName, event => {
@@ -2202,7 +2874,7 @@
     // Only adjust visible interpolation. Preserve per-tween timing, delays,
     // callbacks, queue ownership, repeat cycles and non-DOM counters. The
     // shared GSAP clock below accelerates related native tweens together.
-    if (!nativeMotionEnabled() || !(duration > .04) || !vars || typeof vars !== 'object' ||
+    if (!(nativeMotionEnabled() || softEffectsEnabled() || refinedEffectsEnabled()) || !(duration > .04) || !vars || typeof vars !== 'object' ||
         vars.repeat || vars.yoyo || vars.bezier || vars.onUpdate || !motionTargets(target)) return vars;
     const values = vars.css || vars;
     if (typeof values !== 'object') return vars;
@@ -2211,7 +2883,15 @@
     if (!spatial && !fade) return vars;
     const nodes = typeof target === 'string' ? document.querySelectorAll(target) : target?.nodeType === 1 ? [target] : target;
     const node = nodes?.length === 1 ? nodes[0] : null;
+    if (node && ['ss_glow', 'ss_spiral'].includes(node.id) && refinedEffectsEnabled()) {
+      // DuelingBook+: the same artwork, half the burst and about a third of the turn, easing out instead of a snap.
+      const effect = { ...values };
+      if ('scale' in effect && effect.scale > 1) effect.scale = Math.min(effect.scale, node.id === 'ss_glow' ? 2.8 : 3.2);
+      if ('rotation' in effect) effect.rotation = Math.round(effect.rotation * .36);
+      return { ...vars, ...(vars.css ? { css: effect } : effect), ease: smoothEase };
+    }
     if (node && ['ss_glow', 'ss_spiral'].includes(node.id)) {
+      if (!softEffectsEnabled()) return vars;
       // These two native layers are decorative. Keep their queue/reset
       // callbacks and timing, but replace the sixfold spinning burst with
       // two gentle rings. The summoned card's movement is unchanged.
@@ -2220,13 +2900,14 @@
       if ('rotation' in effect) effect.rotation = 0;
       return { ...vars, ...(vars.css ? { css: effect } : effect), ease: spatial ? progress => 1 - Math.pow(1 - progress, 3) : smoothEase };
     }
+    if (!nativeMotionEnabled()) return vars;
     // Endpoint-only interpolation removes travel for reduced-motion users
     // without completing callbacks early or revealing future game state.
     return { ...vars, ease: reducedMotion?.matches && spatial ? stillEase : smoothEase };
   }
   function restoreMotionSpeed() {
-    if (speedApplied && speedOwner.globalTimeScale() === motionSpeed) speedOwner.globalTimeScale(oldSpeed);
-    speedApplied = false; speedOwner = null;
+    if (speedApplied && speedOwner.globalTimeScale() === speedValue) speedOwner.globalTimeScale(oldSpeed);
+    speedApplied = false; speedOwner = null; speedValue = null;
   }
   function summonColors(card) {
     const palette = rules.cardPalette(card.data('cardfront'), !!card.data('face_down'));
@@ -2243,7 +2924,7 @@
   }
   function validMoveSummon(effect) {
     const card = effect.card;
-    return nativeMotionEnabled() && !reducedMotion?.matches && effect.duel === window.duelId && effect.player === window.player1 &&
+    return softEffectsEnabled() && !reducedMotion?.matches && effect.duel === window.duelId && effect.player === window.player1 &&
       card?.[0]?.isConnected && card.data('id') === effect.cardId &&
       [window.player1, window.player2].flatMap(p => [1, 2, 3, 4, 5].map(i => p?.['m' + i]))
         .concat(window.linkLeft, window.linkRight).some(host => same(host, card));
@@ -2270,31 +2951,37 @@
   function animations() {
     window.DBETTERConstructor?.tick();
     const tween = window.TweenMax;
-    const active = nativeMotionEnabled();
+    const speed = nativeMotionEnabled(), soft = softEffectsEnabled(), refined = refinedEffectsEnabled(), steady = steadyMotionEnabled(), active = speed || soft || refined || steady;
     document.documentElement.classList.toggle('dblite-smooth-motion', (config.animations && config.cardMotion) && !conflict());
     document.documentElement.classList.toggle('dblite-declare-off', !config.animations || !config.declareGlow || conflict());
     document.documentElement.classList.toggle('dblite-motion-off', !(config.animations && config.cardMotion) || conflict());
-    document.documentElement.classList.toggle('dblite-summon-motion', active);
+    document.documentElement.classList.toggle('dblite-summon-motion', soft);
+    document.documentElement.classList.toggle('dblite-refined-effects', refined);
     document.documentElement.classList.toggle('dblite-hide-spiral', config.hideSummonSpiral);
+    // Calm motion preset: the Rated card appears without its zoom, slide and count-up, as with reduced motion.
+    document.documentElement.classList.toggle('dblite-calm', !config.lively);
     clearMoveSummons();
     for (const name of ['specialSummon', 'summonToken', 'move']) {
       const summon = window[name];
-      if (!active || typeof summon !== 'function' || rules.hasHook(summon, wrappers.get(name))) continue;
+      if (!(soft || refined) || typeof summon !== 'function' || rules.hasHook(summon, wrappers.get(name))) continue;
       const wrapped = function (...args) {
         if (window.DBETTERRebuilding) return summon.apply(this, args);
         const previous = summonContext;
-        summonContext = nativeMotionEnabled() ? (name === 'move' ? moveSummonContext(...args) : { type: name }) : null;
+        summonContext = softEffectsEnabled() ? (name === 'move' ? moveSummonContext(...args) : { type: name }) :
+          refinedEffectsEnabled() && name !== 'move' ? { type: name } : null;
         try { return summon.apply(this, args); } finally { summonContext = previous; }
       };
       wrapped.dbliteHistoryHook = summon.dbliteHistoryHook;
-      rules.markHook(wrapped, summon); wrappers.set(name, wrapped); window[name] = wrapped;
+      rules.markHook(wrapped, summon); wrappers.set(name, wrapped); Reflect.set(window, name, wrapped);
     }
-    const accelerate = active && !window.replay && !/^(rps|tp)_/.test(window.currentLabel || '') && Number(window.turnCount ?? 1) > 0;
-    if (speedApplied && (!accelerate || speedOwner !== tween)) restoreMotionSpeed();
+    const accelerate = speed && !reducedMotion?.matches && !window.replay && !/^(rps|tp)_/.test(window.currentLabel || '') && Number(window.turnCount ?? 1) > 0;
+    // Steady card moves step in for Lively's faster clock.
+    const clock = accelerate && !steady ? motionSpeed : null;
+    if (speedApplied && (clock !== speedValue || speedOwner !== tween)) restoreMotionSpeed();
     if (tween && typeof tween.globalTimeScale === 'function') {
-      if (accelerate && !speedApplied) {
+      if (clock && !speedApplied) {
         oldSpeed = tween.globalTimeScale(); speedOwner = tween;
-        tween.globalTimeScale(motionSpeed); speedApplied = true;
+        tween.globalTimeScale(clock); speedApplied = true; speedValue = clock;
       }
     }
     for (const [method, hook] of motionHooks) {
@@ -2307,9 +2994,16 @@
       const original = tween[method];
       if (typeof original !== 'function' || rules.hasHook(original, motionHooks.get(method)?.wrapped)) continue;
       const wrapped = function (...args) {
-        if (window.DBETTERRebuilding) return original.apply(this, args);
+        // The opening hand: DuelingBook takes a card off its list when that card's own tween ends, and a second tween of
+        // the same length starts the next draw. Lengthening only the card's (Steady card moves) dealt the same card again
+        // (user report, 2026-11-25). Under Spellspeed's own duel view DuelingBook's cards are hidden: nothing to smooth.
+        if (window.DBETTERRebuilding || openingDraw || document.documentElement.classList.contains('dblite-own-on')) return original.apply(this, args);
         const index = method === 'fromTo' ? 3 : 2;
         args[index] = motionVars(args[0], args[1], args[index]);
+        if (method === 'to' && steadyMotionEnabled()) {
+          const steady = steadyTween(args[0], args[1], args[index]);
+          if (steady) { args[1] = steady.duration; args[index] = steady.vars; }
+        }
         const vars = args[index], card = args[0];
         // Apply this card's palette on arrival, alongside the native effect.
         // Keep the native reveal, callback receiver and queue timing intact.
@@ -2324,7 +3018,7 @@
           const complete = vars.onComplete;
           args[index] = { ...vars, onComplete: function (...params) {
             if (context.type === 'move') playMoveSummon(context);
-            else if (nativeMotionEnabled()) summonColors(card);
+            else if (softEffectsEnabled() || refinedEffectsEnabled()) summonColors(card);
             return complete.apply(this, params);
           } };
         }
@@ -2335,7 +3029,9 @@
     if (!animationStyle) {
       animationStyle = document.createElement('style'); document.head.appendChild(animationStyle);
     }
-    const animationCss = active ? '#select_zones.glowing>div{animation:none!important}' : '';
+    // DuelingBook+ keeps DuelingBook's zone pulse, slower and eased, unless Lively stops it.
+    const animationCss = speed ? '#select_zones.glowing>div{animation:none!important}' :
+      refined ? '#select_zones.glowing>div{animation-duration:2.2s!important;animation-timing-function:ease-in-out!important}' : '';
     if (animationStyle.textContent !== animationCss) animationStyle.textContent = animationCss;
     for (const name of ['startChooseMonsterZones', 'startChooseMonsterZones2', 'startChooseSpellZones',
       'startChooseSTZones', 'startChooseExtraZones', 'startChooseFieldSpellZones']) {
@@ -2351,7 +3047,7 @@
         }
         return result;
       };
-      rules.markHook(wrapped, original); wrappers.set(name, wrapped); window[name] = wrapped;
+      rules.markHook(wrapped, original); wrappers.set(name, wrapped); Reflect.set(window, name, wrapped);
     }
   }
   reducedMotion?.addEventListener?.('change', () => tick());
@@ -2380,8 +3076,8 @@
     const preview = window.preview, node = preview?.[0];
     const name = preview?.data?.('name');
     const url = name !== 'preview' && !preview?.data?.('custom') ? rules.cardUrl(name) : null;
-    if (!url || !window.duel_active || !visible(document.getElementById('duel')) || !visible(node)) {
-      if (cardLink) { cardLink.hidden = true; cardLink.removeAttribute('href'); }
+    if (!url || !rules.duelOn() || !visible(document.getElementById('duel')) || !visible(node)) {
+      if (cardLink) { if (!cardLink.hidden) cardLink.hidden = true; cardLink.removeAttribute('href'); }
       return;
     }
     if (!cardLink) {
@@ -2391,17 +3087,19 @@
     }
     // Stay inside DB's transformed preview, below native chat/log windows.
     if (cardLink.parentNode !== node) node.appendChild(cardLink);
-    cardLink.href = url; cardLink.title = `Look up ${name} on YGOResources`;
-    cardLink.setAttribute('aria-label', cardLink.title);
+    // Written only when they change: no DOM rewrites while the same card stays in the preview.
+    const title = `Look up ${name} on YGOResources`;
+    if (cardLink.getAttribute('href') !== url) cardLink.href = url;
+    if (cardLink.title !== title) cardLink.title = title;
+    if (cardLink.getAttribute('aria-label') !== title) cardLink.setAttribute('aria-label', title);
     const rect = node.getBoundingClientRect();
     // Cancel preview/board scaling so the link retains its readable screen size.
     const scaleX = rect.width / node.offsetWidth || 1, scaleY = rect.height / node.offsetHeight || 1;
     const inverseX = Number.isFinite(scaleX) && scaleX > 0 ? 1 / scaleX : 1;
     const inverseY = Number.isFinite(scaleY) && scaleY > 0 ? 1 / scaleY : 1;
-    cardLink.style.left = `${4 * inverseX}px`;
-    cardLink.style.bottom = `${4 * inverseY}px`;
-    cardLink.style.transform = `scale(${inverseX}, ${inverseY})`;
-    cardLink.hidden = false;
+    const place = { left: `${4 * inverseX}px`, bottom: `${4 * inverseY}px`, transform: `scale(${inverseX}, ${inverseY})` };
+    for (const [prop, value] of Object.entries(place)) if (cardLink.style[prop] !== value) cardLink.style[prop] = value;
+    if (cardLink.hidden) cardLink.hidden = false;
   }
   let previewSource = null, redirectedScroll = null;
   function stopDescriptionScroll() {
@@ -2473,7 +3171,7 @@
         reconcilePreviewImages();
         previewSource = args[0]?.[0] || null; updateCardLink(); return result;
       };
-      rules.markHook(previewHook, original); window.previewFront = previewHook;
+      rules.markHook(previewHook, original); Reflect.set(window, 'previewFront', previewHook);
     }
     updateCardLink();
   }
@@ -2514,7 +3212,7 @@
         }, onComplete: function (...params) { clear(); return vars.onComplete?.apply(this, params); } };
         try { token.tween = original.apply(this, args); return token.tween; } catch (error) { clear(); throw error; }
       };
-      rules.markHook(wrapped, original); travelHooks.set(method, { engine, wrapped }); engine[method] = wrapped;
+      rules.markHook(wrapped, original); travelHooks.set(method, { engine, wrapped }); Reflect.set(engine, method, wrapped);
     }
   }
   let replayRate = 1, replayRateControl, replayClock, replayClockBefore, replayClockApplied, replayStepClock;
@@ -2604,7 +3302,7 @@
 
         }
       };
-      rules.markHook(wrapped, original); replayHooks.set(name, wrapped); window[name] = wrapped;
+      rules.markHook(wrapped, original); replayHooks.set(name, wrapped); Reflect.set(window, name, wrapped);
     }
     // GSAP globalTimeScale drives both seconds and useFrames roots, including
     // TweenLite, TimelineMax and delayedCall. Wrap callbacks only: never divide
@@ -2634,7 +3332,7 @@
           const depth = replayEffectDepth; replayEffectDepth = 0;
           try { return original.apply(this, args); } finally { replayEffectDepth = depth; }
         };
-        wrapped.dbliteReplayTiming = true; rules.markHook(wrapped, original); engine[method] = wrapped;
+        wrapped.dbliteReplayTiming = true; rules.markHook(wrapped, original); Reflect.set(engine, method, wrapped);
       }
     }
     const jq = window.jQuery;
@@ -2742,10 +3440,10 @@
     }
     replayRateControl.hidden = !visible(fast.closest('#duel') || fast);
   }
-  document.addEventListener('click', event => { if (event.target.closest?.('#play_btn,#pause_btn,#pause_replay_btn,#fast_btn,#next_btn')) queueMicrotask(replaySpeed); }, true);
-  function hasOwnWheelBehavior(target) {
+  document.addEventListener('click', event => { if (rules.skipInput(event)) return; if (event.target.closest?.('#play_btn,#pause_btn,#pause_replay_btn,#fast_btn,#next_btn')) queueMicrotask(replaySpeed); }, true);
+  function hasOwnWheelBehavior(target, card) {
     if (target.closest?.('input,textarea,select,[contenteditable="true"],[role="slider"],.chat,#chats,#duel_log,#watch_chat,#watchers,#online_users,.dblite-action-history,.dblite-menu,.dblite-view-settings,.dblite-panel,.dblite-builder-search,#card_menu,#combo')) return true;
-    for (let node = target; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+    for (let node = target; node && node !== card?.parentElement && node !== document.body && node !== document.documentElement; node = node.parentElement) {
       const css = getComputedStyle(node);
       if ((/(auto|scroll|overlay)/.test(css.overflowY) && node.scrollHeight > node.clientHeight + 1) ||
           (/(auto|scroll|overlay)/.test(css.overflowX) && node.scrollWidth > node.clientWidth + 1)) return true;
@@ -2754,14 +3452,19 @@
   }
   // Keep the description's native wheel behavior. Elsewhere, smoothly scroll
   // that same viewport, unless the pointer is over another scrolling surface.
-  document.addEventListener('wheel', event => {
+  document.addEventListener('wheel', event => { if (rules.skipInput(event)) return;
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || !event.deltaY ||
         Math.abs(event.deltaX) > Math.abs(event.deltaY) || conflict() || gesture?.active || document.hidden) return;
-    const preview = window.preview?.[0] || document.getElementById('preview');
-    const text = document.getElementById('preview_txt');
-    const screen = preview?.closest('#duel,#deck_constructor');
-    if (!visible(preview) || !visible(text) || !visible(screen)) return;
-    if (text.contains(event.target) || hasOwnWheelBehavior(event.target)) { stopDescriptionScroll(); return; }
+    const deck = window.currentLabel === 'deck_constructor' && document.getElementById('deck_constructor');
+    const preview = deck ? deck.querySelector('#preview') : window.preview?.[0] || document.getElementById('preview');
+    const screen = deck || preview?.closest('#duel,#deck_constructor');
+    const text = deck ? deck.querySelector('#preview_txt') : document.getElementById('preview_txt');
+    // The tilt stage covers the native art and deliberately hides its source. A deck card
+    // also reads this description; empty space around it keeps the deck's own scrolling.
+    const card = deck && event.target.closest?.('#deck_constructor :is(.deck_card,.side_card,.extra_card,#preview,.sp-quick-preview),.sp-rare-stage,.sp-rise-target');
+    if (card && (event.buttons || card.closest('.sp-turning'))) return;
+    if ((!card && !visible(preview)) || !visible(text) || !visible(screen)) return;
+    if (text.contains(event.target) || hasOwnWheelBehavior(event.target, card)) { stopDescriptionScroll(); return; }
     if (['dim','overlay','confirm','confirm2','input'].some(id => visible(document.getElementById(id)))) return;
     const viewport = [...text.querySelectorAll('[data-overlayscrollbars-viewport],.os-viewport,.os_viewport'), text]
       .find(node => node.clientHeight > 0 && node.scrollHeight > node.clientHeight + 1);
@@ -2770,6 +3473,7 @@
     const previous = redirectedScroll;
     const accumulating = previous?.viewport === viewport && Date.now() - previous.time < 700 && Math.sign(delta) === previous.direction;
     const top = Math.max(0, Math.min(viewport.scrollHeight - viewport.clientHeight, (accumulating ? previous.top : viewport.scrollTop) + delta));
+    if (card && (delta < 0 && viewport.scrollTop <= 0 || delta > 0 && viewport.scrollTop >= viewport.scrollHeight - viewport.clientHeight)) return;
     const smooth = (config.animations && config.cardMotion) && !reducedMotion?.matches && typeof viewport.scrollTo === 'function';
     redirectedScroll = smooth ? { viewport, top, direction: Math.sign(delta), time: Date.now() } : null;
     if (smooth) viewport.scrollTo({ top, behavior: 'smooth' });
@@ -2780,54 +3484,116 @@
   document.addEventListener('scrollend', event => {
     if (event.target === redirectedScroll?.viewport && Math.abs(event.target.scrollTop - redirectedScroll.top) < 1) redirectedScroll = null;
   }, true);
-  document.addEventListener('pointerdown', stopDescriptionScroll, true);
+  document.addEventListener('pointerdown', event => { if (rules.skipInput(event)) return; stopDescriptionScroll(event); }, true);
   window.addEventListener('blur', stopDescriptionScroll);
 
   // DB fits card names while constructing a front, sometimes before it has
   // measurable dimensions or its font has loaded. Refit the complete title
   // when visible, using the same horizontal compression as native setText.
   const cardNameFits = new WeakMap();
+  const cardNameStyles = new WeakMap();
+  const CARD_NAMES = '.cardfront .name_txt,.cardfront .name2_txt';
+  const NAME_MIN_SQUEEZE = 0.55;
   let cardNameFrame = null;
+  let nameRoots = [];
   const observedNames = new Set();
   const nameResize = window.ResizeObserver ? new ResizeObserver(entries => { for (const entry of entries) dirtyNames.add(entry.target); queueCardNames(); }) : null;
   const dirtyNames = new Set();
-  function fitCardNames(names = document.querySelectorAll(".cardfront .name_txt,.cardfront .name2_txt")) {
+  function fitCardNames(names) {
     for (const name of names) {
-      if (!observedNames.has(name)) { observedNames.add(name); nameResize?.observe(name); }
+      if (!nameRoots.some(root => root.contains(name))) continue;
+      if (!observedNames.has(name)) {
+        observedNames.add(name); nameResize?.observe(name);
+        nameStyles.observe(name, { attributes: true, attributeFilter: ['style'] });
+      }
       if (!name.textContent || !name.clientWidth || !visible(name)) continue;
-      name.style.whiteSpace = 'nowrap';
-      const width = name.clientWidth, fullWidth = name.scrollWidth;
+      if (name.style.whiteSpace !== 'nowrap') name.style.whiteSpace = 'nowrap';
+      const width = name.clientWidth;
+      let fullWidth = name.scrollWidth;
       if (!fullWidth) continue;
       const key = `${name.textContent}:${width}:${fullWidth}:${name.style.transform}`;
       if (cardNameFits.get(name) === key) continue;
-      const transform = `scaleX(${Math.min(1, width / fullWidth)})`;
+      // Very long names (e.g. "Calamity of the Sacred Beasts - Hamon, Lord of Striking Thunder", 30 %)
+      // turn into an unreadable smear on small cards: squeeze at most to NAME_MIN_SQUEEZE and make up
+      // the rest with a smaller font. The big preview keeps DuelingBook's own fit.
+      if (name.dataset.dbliteNameFont) { name.style.fontSize = ''; delete name.dataset.dbliteNameFont; fullWidth = name.scrollWidth || fullWidth; }
+      let ratio = Math.min(1, width / fullWidth);
+      const size = ratio < NAME_MIN_SQUEEZE && !name.closest('#preview') ? parseFloat(getComputedStyle(name).fontSize) : 0;
+      if (size > 0) {
+        name.style.fontSize = `${Math.round(size * ratio / NAME_MIN_SQUEEZE * 100) / 100}px`;
+        name.dataset.dbliteNameFont = '1';
+        fullWidth = name.scrollWidth || fullWidth;
+        ratio = Math.min(1, width / fullWidth);
+      }
+      const transform = `scaleX(${ratio})`;
       if (name.style.transform !== transform) name.style.transform = transform;
-      name.style.transformOrigin = 'top left';
+      if (name.style.transformOrigin !== 'top left') name.style.transformOrigin = 'top left';
       cardNameFits.set(name, `${name.textContent}:${width}:${fullWidth}:${name.style.transform}`);
+      cardNameStyles.set(name, name.style.cssText);
     }
   }
   const queueCardNames = () => {
-    if (cardNameFrame !== null || !window.document) return;
-    cardNameFrame = requestAnimationFrame(() => { cardNameFrame = null; if (window.document) { fitCardNames([...dirtyNames]); dirtyNames.clear(); } });
+    if (cardNameFrame !== null || !dirtyNames.size || !window.document || document.hidden) return;
+    cardNameFrame = requestAnimationFrame(() => { cardNameFrame = null; if (window.document && !document.hidden) flushCardNames(); });
   };
+  function flushCardNames() {
+    if (cardNameFrame !== null) { cancelAnimationFrame(cardNameFrame); cardNameFrame = null; }
+    fitCardNames(dirtyNames); dirtyNames.clear();
+  }
+  const collectNameStyles = records => {
+    for (const { target } of records) if (cardNameStyles.get(target) !== target.style.cssText) dirtyNames.add(target);
+  };
+  const nameStyles = new MutationObserver(records => { collectNameStyles(records); queueCardNames(); });
   const collectCardNames = records => {
-    for (const record of records) for (const node of record.removedNodes) if (node.nodeType === 1) {
-      for (const name of [node, ...node.querySelectorAll('.name_txt,.name2_txt')]) if (!name.isConnected && observedNames.has(name)) { nameResize?.unobserve(name); observedNames.delete(name); }
-    }
     for (const record of records) {
       const node = record.target.nodeType === 1 ? record.target : record.target.parentElement;
-      const name = node?.closest('.cardfront .name_txt,.cardfront .name2_txt'); if (name) dirtyNames.add(name);
+      const name = node?.closest(CARD_NAMES); if (name) dirtyNames.add(name);
       for (const added of record.addedNodes) if (added.nodeType === 1) {
-        if (added.matches('.cardfront .name_txt,.cardfront .name2_txt')) dirtyNames.add(added);
-        for (const name of added.querySelectorAll('.cardfront .name_txt,.cardfront .name2_txt')) dirtyNames.add(name);
+        if (added.matches(CARD_NAMES)) dirtyNames.add(added);
+        for (const name of added.querySelectorAll(CARD_NAMES)) dirtyNames.add(name);
       }
     }
-    if (dirtyNames.size) queueCardNames();
   };
-  const cardNameObserver = new MutationObserver(collectCardNames);
-  cardNameObserver.observe(document.body, { subtree: true, childList: true, characterData: true });
-  document.fonts?.addEventListener('loadingdone', () => fitCardNames());
-  document.fonts?.ready.then(() => { if (window.document) fitCardNames(); });
+  const cardNameObserver = new MutationObserver(records => { collectCardNames(records); queueCardNames(); });
+  function stopCardNames() {
+    cardNameObserver.disconnect(); nameStyles.disconnect(); nameResize?.disconnect();
+    if (cardNameFrame !== null) cancelAnimationFrame(cardNameFrame);
+    nameRoots = []; cardNameFrame = null; observedNames.clear(); dirtyNames.clear();
+  }
+  function layoutCardNames(onDuel, safety) {
+    const label = window.currentLabel;
+    const screen = label && !['duel_room', 'main_menu', 'front_page'].includes(label) ? document.getElementById(label) : null;
+    const candidates = [screen, ...(onDuel ? ['duel', 'view', 'preview'].map(id => document.getElementById(id)) :
+      label === 'deck_constructor' || !label ? [document.getElementById('deck_constructor')] : [])];
+    const roots = [...new Set(candidates.filter(Boolean))].filter(node => !candidates.some(other => other && other !== node && other.contains(node)));
+    if (roots.length !== nameRoots.length || roots.some((node, i) => node !== nameRoots[i])) {
+      stopCardNames(); nameRoots = roots;
+      for (const root of roots) {
+        cardNameObserver.observe(root, { subtree: true, childList: true, characterData: true });
+        for (const name of root.querySelectorAll(CARD_NAMES)) dirtyNames.add(name);
+      }
+    }
+    collectCardNames(cardNameObserver.takeRecords());
+    collectNameStyles(nameStyles.takeRecords());
+    if (safety) {
+      const gone = [...observedNames].filter(name => !roots.some(root => root.contains(name)));
+      if (gone.length) {
+        nameStyles.disconnect();
+        for (const name of gone) { nameResize?.unobserve(name); observedNames.delete(name); }
+        for (const name of observedNames) nameStyles.observe(name, { attributes: true, attributeFilter: ['style'] });
+      }
+      // Fallback for native layout or font changes without an observer notification.
+      for (const root of roots) for (const name of root.querySelectorAll(CARD_NAMES)) dirtyNames.add(name);
+    }
+    if (dirtyNames.size) flushCardNames();
+  }
+  function refitCardNames() {
+    if (!window.document || document.hidden) return;
+    for (const name of observedNames) { cardNameFits.delete(name); dirtyNames.add(name); }
+    queueCardNames();
+  }
+  document.fonts?.addEventListener('loadingdone', refitCardNames);
+  document.fonts?.ready.then(refitCardNames);
 
   // Native select focus can scroll a transformed, overflow-hidden board.
   // Restore only its fixed containers, never the deck/search scroll panes.
@@ -2850,9 +3616,9 @@
     if (event.type === 'pointerdown') event.target.focus({ preventScroll: true });
     restoreBanlistScroll(); queueMicrotask(restoreBanlistScroll); requestAnimationFrame(restoreBanlistScroll);
   };
-  document.addEventListener('pointerdown', captureBanlistScroll, true);
+  document.addEventListener('pointerdown', event => { if (rules.skipInput(event)) return; captureBanlistScroll(event); }, true);
   document.addEventListener('focusin', captureBanlistScroll, true);
-  document.addEventListener('keydown', event => { if (isBanlist(event.target)) captureBanlistScroll(event); }, true);
+  document.addEventListener('keydown', event => { if (rules.skipInput(event)) return; if (isBanlist(event.target)) captureBanlistScroll(event); }, true);
   document.addEventListener('scroll', event => {
     if (isBanlist(document.activeElement) && banlistScroll?.some(item => item.node === event.target || event.target === document)) restoreBanlistScroll();
   }, true);
@@ -2954,6 +3720,7 @@
   }
   function linkPreviewText() {
     const text = document.getElementById('preview_txt');
+    // The DuelingBook look's copy of the card text carries these links too (db-mirror.js; user, 2026-11-28).
     if (!text || !config.previewLinks) return;
     const walker = document.createTreeWalker(text, NodeFilter.SHOW_TEXT), nodes = [];
     for (let node = walker.nextNode(); node; node = walker.nextNode()) if (!node.parentElement.closest('.dblite-card-ref') && (quoted.lastIndex = 0, quoted.test(node.data))) nodes.push(node);
@@ -2980,6 +3747,21 @@
     quoted.lastIndex = 0;
     linkStats(text);
     previewFooter(text);
+  }
+  // Customize → Card text of the duel view (own-duel.js cardText, 'printed' | 'split'): in its DuelingBook layout the card read on the
+  // left is DuelingBook's own preview, so the choice is applied here, there only (the Deck Constructor keeps Separate effects).
+  let ownCardText = null;
+  try { const v = localStorage.getItem('spellspeed-card-text'); if (v === 'printed' || v === 'split') ownCardText = v; } catch {}
+  window.addEventListener('spellspeed-card-text', event => { if (event.detail === 'printed' || event.detail === 'split') { ownCardText = event.detail; refreshEffectText(); } });
+  // The card text with its effects apart (effect-text.js), from DuelingBook's own preview data.
+  function effectText() {
+    const text = document.getElementById('preview_txt'), data = key => window.preview?.data?.(key);
+    if (!text || !window.SpellspeedEffectText) return;
+    const card = data('name') ? { name: data('name'), effect: data('effect'), pendulum_effect: data('pendulum_effect'), card_type: data('card_type'), type: data('type'), monster_color: data('monster_color'), pendulum: data('pendulum_effect') ? 1 : 0 } : null;
+    const normal = card?.card_type === 'Monster' && card.monster_color === 'Normal' && !card.pendulum_effect;
+    const dblook = document.documentElement.classList.contains('dblite-own-dblook');
+    const on = dblook ? ownCardText === 'split' : ownCardText && document.documentElement.classList.contains('dblite-own-under') ? ownCardText === 'split' : config.effectText;
+    try { window.SpellspeedEffectText.apply(text, normal ? null : card, { on, ocg: config.effectOcg, color: config.effectColors }); } catch (error) { console.warn('Spellspeed card text:', error); }
   }
   // Wraps each snippet of the card text in <mark>, across the text's links (one text node at a time). Quotes and case are ignored.
   function markDescribed(text, snippets) {
@@ -3014,6 +3796,15 @@
       if (current === box) break;
     }
     return '';
+  }
+  // The footer keeps the colour it got when it was made: after switching the look (Night to Classic), or when it was made
+  // during the box's background transition, it stayed a grey bar on the white Classic box (user, 2026-11-07). Each tick
+  // puts the box's current colour back (written only on change).
+  function footerColours() {
+    for (const more of document.querySelectorAll('#preview_txt .dblite-preview-more')) {
+      const colour = boxColour(more.parentElement, more.closest('#preview_txt'));
+      if (more.style.backgroundColor !== colour) more.style.backgroundColor = colour;
+    }
   }
   // Under the card text: the card's archetype(s), and in the deck constructor a reverse search
   // for the cards that add or Summon it. DuelingBook replaces the text with each preview.
@@ -3083,7 +3874,19 @@
       // What the starter or its step does to the card ("sends the card to the GY"); "gets the card" when it is not known.
       const does = action => ({ add: 'adds the card to your hand', summon: 'Special Summons the card', set: 'Sets or places the card', send: 'sends the card to the GY', banish: 'banishes the card' })[action] || 'gets the card';
       const cardRef = shown => { const ref = document.createElement('span'); ref.className = 'dblite-card-ref dblite-step-ref'; ref.dataset.card = String(shown.id); ref.textContent = shown.name; ref.title = `Show “${shown.name}”`; return ref; };
-      if (step && how?.move === 'material') {
+      if (how?.lines?.some(witness => witness.depth > 2) || how?.lines?.length > 1) {
+        for (const witness of how.lines) {
+          const row = line();
+          row.append('⤺ ', cardRef(card));
+          for (const handoff of witness.steps) {
+            const next = api.catalogCard(handoff.targetId);
+            if (next) row.append(' → ', cardRef(next));
+          }
+          if (witness.chanceConditions.length) row.append(' (' + witness.chanceConditions.join(', ') + ')');
+          const tag = document.createElement('small'); tag.className = 'dblite-step-tag';
+          tag.textContent = witness.depth + (witness.depth === 1 ? ' step' : ' steps'); row.append(' ', tag);
+        }
+      } else if (step && how?.move === 'material') {
         const summon = `${how.kind[0].toUpperCase()}${how.kind.slice(1)} Summons`, ref = cardRef(step);
         if (!how.with) line().append(`⤺ Step: ${summon} “`, ref, '” with it, which gets the card');
         else line().append(`⤺ Step: ${summon} “`, ref, `” with ${how.alone ? '' : 'it and '}“`, cardRef(how.with), '”, which gets the card');
@@ -3092,8 +3895,10 @@
         const needs = [how.idea.starter && `it needs: ${how.idea.starter}`, how.idea.step && `the step needs: ${how.idea.step}`].filter(Boolean);
         const note = needs.length ? needs.join('; ') : how.idea.generic ? 'the step finds any card of that kind' : 'its timing or limits do not fit a one-card line';
         const tail = `${how.chance ? `, by chance: ${how.chance}` : ''} — ${note}`;
-        if (step) line().append(`⤺ Idea: ${how.move === 'destroy' ? 'destroys' : 'gets'} “`, cardRef(step), `”, which ${does(how.action)}${tail}`);
-        else line().append(`⤺ Idea: ${does(how.action)}${tail}`);
+        // Situational (0.9.4): it waits on the opponent, a battle, damage or counters, so it comes after every plan.
+        const label = how.idea.situational ? '⤺ Idea, situational' : '⤺ Idea';
+        if (step) line().append(`${label}: ${how.move === 'destroy' ? 'destroys' : 'gets'} “`, cardRef(step), `”, which ${does(how.action)}${tail}`);
+        else line().append(`${label}: ${does(how.action)}${tail}`);
       } else if (how?.move === 'direct') {
         // A one-card starter gets the card with its own effect (user, 2026-10-30).
         line().append(`⤺ On its own: ${does(how.action)}${how.chance ? `, by chance: ${how.chance}` : ''}`);
@@ -3117,8 +3922,12 @@
   // has no picture of a whole card). Touch has no hover; a tap opens the card in the overview.
   let cardPeek = null;
   const hideCardPeek = () => cardPeek?.remove();
+  // The same panel for a card name quoted in the card text (user, 2026-11-06), in duels, Solo and the deck constructor:
+  // only a name that is exactly one card's ("Toon World", not the archetype "Toon"). The click is unchanged.
+  const peekCard = ref => ref.dataset.card ? window.DBETTERConstructor?.catalogCard?.(ref.dataset.card)
+    : config.namePeek && !ref.dataset.stats && !ref.dataset.archetype && previewCatalog().names.get(previewNameKey(ref.textContent)) || null;
   function showCardPeek(ref) {
-    const card = window.DBETTERConstructor?.catalogCard?.(ref.dataset.card);
+    const card = peekCard(ref);
     if (!card) return;
     cardPeek ||= Object.assign(document.createElement('div'), { className: 'dblite-card-peek' });
     const art = Object.assign(document.createElement('img'), { alt: '', src: (window.CARD_IMAGES_START || 'https://images.duelingbook.com/low-res/') + encodeURIComponent(card.id) + '.jpg' });
@@ -3135,11 +3944,11 @@
     cardPeek.style.left = Math.max(8, Math.min(box.right + 12, innerWidth - width - 8)) + 'px';
     cardPeek.style.top = Math.max(8, Math.min(box.top - height / 2, innerHeight - height - 8)) + 'px';
   }
-  document.addEventListener('pointerover', event => {
-    const ref = event.pointerType === 'mouse' && event.target.closest?.('#preview_txt .dblite-step-ref');
+  document.addEventListener('pointerover', event => { if (rules.skipInput(event)) return;
+    const ref = event.pointerType === 'mouse' && event.target.closest?.('#preview_txt .dblite-step-ref, #preview_txt .dblite-card-ref');
     if (ref) showCardPeek(ref);
   }, true);
-  document.addEventListener('pointerout', event => { if (event.target.closest?.('.dblite-step-ref')) hideCardPeek(); }, true);
+  document.addEventListener('pointerout', event => { if (rules.skipInput(event)) return; if (event.target.closest?.('.dblite-step-ref, #preview_txt .dblite-card-ref')) hideCardPeek(); }, true);
   // Summon Lab breakdown (user, 2026-10-30): each chosen card and the part of the recipe it fills, then for
   // each Any slot the ways real cards fill it, with up to 3 of them, a search for all, and what remains.
   const labExpanded = new Set();
@@ -3264,7 +4073,7 @@
       for (const property of open.has(type) ? properties[type] : limited[type]) stProperties.push(`${type}:${property}`);
     return { cardTypes: [...cardTypes], frames: anyMonster && framedMonster ? [...frames] : [], stProperties };
   }
-  document.addEventListener('click', event => {
+  document.addEventListener('click', event => { if (rules.skipInput(event)) return;
     if (!config.previewLinks) return;
     const ref = event.target.closest?.('#preview_txt .dblite-card-ref');
     if (!ref) return;
@@ -3301,7 +4110,8 @@
     if (!handled) return;
     event.preventDefault(); event.stopPropagation();
   }, true);
-  const previewObserver = new MutationObserver(() => { previewObserver.disconnect(); try { linkPreviewText(); } finally { observePreview(); } });
+  const previewObserver = new MutationObserver(() => { previewObserver.disconnect(); try { linkPreviewText(); effectText(); } finally { observePreview(); } });
+  function refreshEffectText() { previewObserver.disconnect(); try { effectText(); } finally { observePreview(); } }
   function observePreview() {
     // The card name itself stays plain text, so it can be selected and copied.
     const text = document.getElementById('preview_txt');
@@ -3317,6 +4127,7 @@
     cancelShortcuts();
     if (!config.drag) cleanDrag();
     tick();
+    refreshEffectText();
   });
   function createDuelTools() {
     let controls, sortButton, searchButton, wheelButton, chatButton, search, input, results, count, typing;
@@ -3325,7 +4136,7 @@
     const nativeHooks = new Map(), typists = new Map();
     const inDuel = () => !!window.player1 && visible(document.getElementById('duel')) &&
       /^duel_start/.test(window.currentLabel || '') && !window.resetting && !conflict();
-    const personalHand = () => inDuel() && window.duelist && window.duel_active && !window.replay && !window.tag_duel && !window.automatic;
+    const personalHand = () => inDuel() && window.duelist && rules.duelOn() && !window.replay && !window.tag_duel && !window.automatic;
     const resetOrder = () => { order = []; identities.clear(); };
     const canOrder = () => personalHand() && canPlay() && !document.hidden && !pendingSelection() &&
       !pendingAttach && !workbench?.busy() && !window.viewing && typeof window.organizeHand === 'function' &&
@@ -3361,6 +4172,37 @@
       };
       return type(left) - type(right) || level(left) - level(right) || String(left.name || '').localeCompare(String(right.name || ''), 'en', { sensitivity: 'base', numeric: true });
     }
+    // DuelingBook's duel layout (user, 2026-11-18): from 6 cards on, DuelingBook spreads the hand's centres from 272 to
+    // 704 stage units, so the first card covers its zone-choice checkbox (#choose_zones, 206–230) and the last one its OK
+    // button (738). The OK, Shuffle, Show hand and Sort row moves right (OK at 764, CSS below) and the hand starts where a
+    // 5-card hand does: centres 285–704, drawn 235–754. The
+    // positions come from organizeHand (left only) and from the move of a drawn or returned card to handDestination
+    // (left and the hand row's top), both through TweenMax.to, so the fit applies there and to player 1's hand only.
+    const HAND_NATIVE = [272, 704], HAND_FIT = [285, 704];
+    function fitHandLeft(target, vars) {
+      const p = window.player1, left = vars?.left, hand = p?.hand_arr;
+      if (config.duelLayout !== false || typeof left !== 'number' || !Array.isArray(hand) || left < HAND_NATIVE[0] || left > HAND_NATIVE[1]) return vars;
+      const held = hand.includes(target);
+      if (!(held ? vars.top === undefined || vars.top === p.handY : typeof p.handY === 'number' && vars.top === p.handY)) return vars;
+      if (hand.length + (held ? 0 : 1) < 6) return vars;
+      const [a, b] = HAND_NATIVE, [c, d] = HAND_FIT;
+      return { ...vars, left: Math.round((c + (left - a) * (d - c) / (b - a)) * 100) / 100 };
+    }
+    // The wrapper sits on TweenMax.to only while DuelingBook's layout is on in a duel, so DuelingBook's own TweenMax.to
+    // comes back otherwise (the motion code restores its own wrapper the same way). It is taken off only while it is
+    // the outermost one; under another wrapper it stays (it passes through outside DuelingBook's layout) and is not
+    // installed twice.
+    let handTween = null;
+    function hookHandTween(on) {
+      const tween = window.TweenMax;
+      if (handTween && (!on || handTween.owner !== tween) && handTween.owner.to === handTween.wrapped) {
+        handTween.owner.to = handTween.original; handTween = null;
+      }
+      if (!on || typeof tween?.to !== 'function' || handTween?.owner === tween) return;
+      const original = tween.to;
+      const wrapped = function (target, time, vars, ...rest) { return original.call(this, target, time, fitHandLeft(target, vars), ...rest); };
+      rules.markHook(wrapped, original); handTween = { owner: tween, original, wrapped }; Reflect.set(tween, 'to', wrapped);
+    }
     function hookHand() {
       for (const name of ['organizeHand', 'shuffleHand2']) {
         const original = window[name];
@@ -3378,7 +4220,7 @@
           try { return original.call(this, p, ...args); }
           finally { p.hand_arr = canonical; }
         };
-        rules.markHook(wrapped, original); nativeHooks.set(name, wrapped); window[name] = wrapped;
+        rules.markHook(wrapped, original); nativeHooks.set(name, wrapped); Reflect.set(window, name, wrapped);
       }
     }
     function insertion(card, x) {
@@ -3400,12 +4242,24 @@
       const { remaining, index } = insertion(g.card, x); remaining.splice(index, 0, g.card); arrange(remaining);
     }
     function markInsertion(g, x, target) {
-      g.insertion?.remove(); g.insertion = null;
-      if (g.source !== 'hand_arr' || target?.kind !== 'hand' || !canOrder()) return;
-      const marker = document.createElement('div'); marker.className = 'dblite-hand-insert';
-      const { line } = insertion(g.card, x);
-      marker.style.cssText = `left:${line}px;top:${target.rect.top + 8}px;height:${Math.min(110, target.rect.height - 16)}px`;
-      g.layer.append(marker); g.insertion = marker;
+      if (g.source !== 'hand_arr') return;
+      g.insertionTarget = target?.kind === 'hand' ? target : null;
+      g.insertionX = x;
+      if (g.insertionFrame != null || !g.insertionTarget && !g.insertion) return;
+      g.insertionFrame = requestAnimationFrame(() => {
+        g.insertionFrame = null;
+        if (gesture !== g || document.hidden) return;
+        const hand = g.insertionTarget;
+        if (!hand || !canOrder()) { if (g.insertion) g.insertion.hidden = true; return; }
+        if (!g.insertion) {
+          g.insertion = document.createElement('div'); g.insertion.className = 'dblite-hand-insert';
+          g.layer.append(g.insertion);
+        }
+        const { line } = insertion(g.card, g.insertionX);
+        if (g.insertion.hidden) g.insertion.hidden = false;
+        const style = `left:${line}px;top:${hand.rect.top + 8}px;height:${Math.min(110, hand.rect.height - 16)}px`;
+        if (g.insertionStyle !== style) { g.insertionStyle = style; g.insertion.style.cssText = style; }
+      });
     }
     function makeButton(text, action) {
       const node = document.createElement('button'); node.type = 'button'; node.textContent = text; node.onclick = action; return node;
@@ -3442,11 +4296,27 @@
       const margin = stage ? stage.left - left - 8 : 0;
       // Phones: stay in the margin left of the board (never over the card preview) when it is 120 px or wider.
       const phoneWidth = row?.width && margin >= 100 ? margin : null;
-      const width = Math.min(phoneWidth ?? searchSize?.width ?? Math.min(250, Math.max(170, margin)), innerWidth - left - 10);
-      const height = Math.max(160, Math.min(searchSize?.height ?? Math.round(innerHeight * .62), bottom - 10));
+      let x = left, end = bottom, width = Math.min(phoneWidth ?? searchSize?.width ?? Math.min(250, Math.max(170, margin)), innerWidth - left - 10);
+      const tall = () => Math.max(160, Math.min(searchSize?.height ?? Math.round(innerHeight * .62), end - 10));
+      let height = tall();
+      // Never over DuelingBook's card overview (user, 2026-11-18: players hover the results and read the card there):
+      // a window margin beside the board when one is wide enough, else just right of the overview.
+      const overview = row?.width ? [] : ['preview', 'preview_txt'].map(id => document.getElementById(id))
+        .filter(node => visible(node)).map(node => node.getBoundingClientRect()).filter(rect => rect.width && rect.height);
+      if (overview.length) {
+        const ov = { left: Math.min(...overview.map(r => r.left)), top: Math.min(...overview.map(r => r.top)), right: Math.max(...overview.map(r => r.right)), bottom: Math.max(...overview.map(r => r.bottom)) };
+        const top = Math.max(10, end - height);
+        if (x < ov.right && x + width > ov.left && top < ov.bottom && top + height > ov.top) {
+          const leftRoom = stage ? Math.min(stage.left, ov.left) - 16 : 0, rightRoom = stage ? innerWidth - stage.right - 16 : 0;
+          if (leftRoom >= 170) { x = 8; width = Math.min(width, leftRoom); end = innerHeight - 12; }
+          else if (rightRoom >= 170) { x = stage.right + 8; width = Math.min(width, rightRoom); end = innerHeight - 12; }
+          else { x = ov.right + 8; width = Math.max(140, Math.min(width, innerWidth - x - 10)); }
+          height = tall();
+        }
+      }
       search.style.width = width + 'px'; search.style.height = height + 'px'; placedSize = { width, height };
-      search.style.left = left + 'px'; search.style.top = Math.max(10, bottom - height) + 'px';
-      search.style.maxHeight = Math.max(200, bottom - 10) + 'px';
+      search.style.left = x + 'px'; search.style.top = Math.max(10, end - height) + 'px';
+      search.style.maxHeight = Math.max(200, end - 10) + 'px';
       requestAnimationFrame(() => { positioningSearch = false; });
       if (searchResize && !search.dbliteObserved) { searchResize.observe(search); search.dbliteObserved = true; }
     }
@@ -3524,6 +4394,9 @@
       try { deck = JSON.parse(localStorage.getItem('dbetter-deck-chat') || '{}')?.[deckChatName()] || []; } catch { /* No deck messages. */ }
       return rules.chatList([...rules.chatList(deck, []), ...(config.chatPresets || [])], []).slice(0, 8);
     }
+    // Spellspeed's own duel view offers the same messages (its Quick chat button).
+    window.DBLiteDeckName = () => deckChatName();
+    window.DBLiteQuickChat = () => (config.chatWheel ? chatMessages() : []);
     let chatWheel = null;
     function openChatWheel() {
       if (chatWheel) { chatWheel.close(); return; }
@@ -3538,13 +4411,15 @@
           if (inDuel() && window.duelist && typeof window.Send === 'function') window.Send({ action: 'Duel', play: 'Duel message', message, html: 0 });
         } })) });
     }
-    document.addEventListener('mousedown', event => { if (chatWheel && !event.target.closest?.('.dblite-chat-wheel,.dblite-chat-wheel-button,.dbetter-chat-corner')) chatWheel.close(); }, true);
-    document.addEventListener('keydown', event => { if (event.key === 'Escape' && chatWheel) { event.preventDefault(); event.stopImmediatePropagation(); chatWheel.close(); } }, true);
+    document.addEventListener('mousedown', event => { if (rules.skipInput(event)) return; if (chatWheel && !event.target.closest?.('.dblite-chat-wheel,.dblite-chat-wheel-button,.dbetter-chat-corner')) chatWheel.close(); }, true);
+    document.addEventListener('keydown', event => { if (rules.skipInput(event)) return; if (event.key === 'Escape' && chatWheel) { event.preventDefault(); event.stopImmediatePropagation(); chatWheel.close(); } }, true);
     let chatRow, chatPlacement, chatMeasured = '';
     const chatStyle = document.createElement('style');
     document.head.append(chatStyle);
     function placeChat() {
       if (!chatButton?.isConnected && !controls?.isConnected) return;
+      // The DuelingBook look copies DuelingBook's plain chat field (db-mirror.js): it stays where DuelingBook put it.
+      if (document.documentElement.classList.contains('dblite-own-dblook')) { if (chatRow?.isConnected) { chatRow.replaceWith(...[...chatRow.children].filter(n => n !== chatButton)); chatRow = null; } if (chatStyle.textContent) chatStyle.textContent = ''; chatWheel?.close(); chatMeasured = ''; return; }
       const field = document.querySelector('#duel .cin_txt');
       const off = !config.chatWheel || !window.duelist || !!window.replay || !inDuel() || !field || !visible(field);
       // Written only on change (Android app, 2026-10-28): re-appending the button and rewriting its attributes on every
@@ -3628,10 +4503,112 @@
       if (data?.play === 'Typing') typists.set(p, { seen: false, duel: window.duelId });
       else if (data?.play === 'Duel message') typists.delete(p);
     }
+    // Find card and the position wheel switch (2026-11-07): left 12, bottom 72 was laid out on a 2560×1440 screen; at 1920×1080
+    // full screen DuelingBook's stage leaves a 96 px margin and the row covered its friends icon and chat bubbles. The spot now
+    // comes from the free space: that row while it clears DuelingBook's corner controls, else a column left of them (under the
+    // Watchers box), else that column with icons only, else a row under the stage. Touch screens keep their layout (touch.js).
+    // Replays add Hide Hands / Show Hand / Show Both and the like button under Watchers (user, 2026-11-09: at 1920×1080
+    // full screen the 0.9.1 spot covered them, and the Record video panel, which follows Find card, went to the top right).
+    const REPLAY_CONTROLS = '#duel>.radiobutton,#show_lbl,#show1_lbl,#show2_lbl,#duel>.like_btn';
+    const TOOL_OBSTACLES = '#online_btn,#chat_btn,#private_btn,#watchers,#watch_chat,' + REPLAY_CONTROLS;
+    let toolsAt = '';
+    function toolsSpot() {
+      const pad = 6, gap = 5, h = 32, n = wheelButton.hidden ? 1 : 2;
+      const boxes = [...document.querySelectorAll(TOOL_OBSTACLES)].filter(visible).map(node => node.getBoundingClientRect()).filter(r => r.width && r.height);
+      if (!boxes.length) return null;
+      const free = (left, top, width, height) => left >= 0 && top >= 0 && left + width <= innerWidth && top + height <= innerHeight &&
+        !boxes.some(r => left < r.right + pad && left + width > r.left - pad && top < r.bottom + pad && top + height > r.top - pad);
+      if (free(12, innerHeight - 72 - h, n > 1 ? 132 + gap + 72 : 132, h)) return null;
+      // The column stays left of DuelingBook's corner icons and of the replay controls.
+      const icons = [...document.querySelectorAll('#online_btn,#chat_btn,#private_btn,' + REPLAY_CONTROLS)].filter(visible).map(node => node.getBoundingClientRect().left).filter(x => x > 0);
+      const room = Math.floor((icons.length ? Math.min(...icons) : innerWidth) - pad - 4), height = n * h + (n - 1) * gap;
+      const width = room >= 96 ? Math.min(132, room) : room >= h ? h : 0;
+      if (width) {
+        // The 0.9.1 bottom line first, then just under each obstacle, lowest first.
+        const tops = [innerHeight - 72 - height, ...boxes.map(r => Math.ceil(r.bottom + pad)).sort((a, b) => b - a)];
+        const top = tops.find(y => free(4, y, width, height));
+        if (top !== undefined) return { mode: width === h ? 'icons' : 'column', left: 4, top, width };
+      }
+      const stage = document.getElementById('content')?.getBoundingClientRect();
+      if (stage && free(12, Math.ceil(stage.bottom + 2), n > 1 ? 132 + gap + 72 : 132, h)) return { mode: 'row', left: 12, top: Math.ceil(stage.bottom + 2) };
+      return null;
+    }
+    function placeTools() {
+      // Hidden under Spellspeed's own duel view (but not in its DuelingBook layout): nothing to place (these page-wide searches cost about 10 % of the time there).
+      if (!controls?.isConnected || document.documentElement.classList.contains('dblite-own-on') && !document.documentElement.classList.contains('dblite-own-under')) return;
+      // DuelingBook's duel layout (user, 2026-11-18): Find card and the Wheel switch sit on the board itself, right of
+      // DuelingBook's friends icon (user, 2026-11-18: under the Extra Deck a hand of 5+ covered them), and scale with it, so no window shape puts them over DuelingBook's controls.
+      const board = config.duelLayout === false && !document.documentElement.classList.contains('dbetter-touch') && document.getElementById('duel');
+      if (controls.parentElement !== (board || document.body)) (board || document.body).append(controls);
+      controls.classList.toggle('dblite-tools-board', !!board);
+      if (board) {
+        if (toolsAt === 'board') return;
+        toolsAt = 'board'; controls.classList.remove('dblite-tools-column', 'dblite-tools-icons');
+        Object.assign(controls.style, { left: '', top: '', bottom: '', width: '' }); return;
+      }
+      if (toolsAt === 'board') toolsAt = null;
+      const spot = document.documentElement.classList.contains('dbetter-touch') ? null : toolsSpot();
+      const key = spot ? `${spot.mode}|${spot.left}|${spot.top}|${spot.width || ''}` : '';
+      if (key === toolsAt) return; // Written only on change.
+      toolsAt = key;
+      controls.classList.toggle('dblite-tools-column', !!spot && spot.mode !== 'row');
+      controls.classList.toggle('dblite-tools-icons', spot?.mode === 'icons');
+      Object.assign(controls.style, spot ? { left: `${spot.left}px`, top: `${spot.top}px`, bottom: 'auto', width: spot.width ? `${spot.width}px` : '' } : { left: '', top: '', bottom: '', width: '' });
+    }
+    // DuelingBook's counts on your own piles (Deck, GY, banished, Extra Deck) can sit over the edge of your hand: the
+    // Extra Deck count over the leftmost hand card, and a lifted hand card then covered it (user, 2026-11-11). A count
+    // that meets a hand card moves up just above the hand; measured from the cards' resting place, not their lift.
+    function clearPileCounts(active) {
+      const hand = active ? (window.player1?.hand_arr || []).map(card => card[0]?.querySelector(':scope > .content')).filter(Boolean) : [];
+      for (const id of ['cid1_txt', 'cig1_txt', 'cib1_txt', 'cie1_txt']) {
+        const count = document.getElementById(id); if (!count) continue;
+        const raised = Number(count.dataset.dbliteRaised) || 0, box = count.getBoundingClientRect();
+        // The duel may be scaled (adaptive layout): translate values are in its own pixels, boxes in the window's.
+        const scale = count.offsetHeight && box.height ? box.height / count.offsetHeight : 1;
+        let up = 0;
+        if (box.width && box.height) {
+          const top = box.top + raised, bottom = box.bottom + raised;
+          const rests = hand.map(content => {
+            const card = content.getBoundingClientRect(), lift = (parseFloat(String(getComputedStyle(content.parentElement).translate || '').split(' ')[1]) || 0) * scale;
+            return { left: card.left, right: card.right, top: card.top - lift, bottom: card.bottom - lift };
+          });
+          const under = rests.filter(card => card.left < box.right && card.right > box.left && card.top < bottom && card.bottom > top);
+          if (under.length) up = Math.min(Math.ceil(bottom - Math.min(...under.map(card => card.top)) + 3), 120);
+        }
+        if (up === raised || up && raised && Math.abs(up - raised) <= 1) continue;
+        count.style.translate = up ? `0 ${-(up / scale).toFixed(1)}px` : '';
+        if (up) count.dataset.dbliteRaised = String(up); else delete count.dataset.dbliteRaised;
+      }
+    }
+    // "X is typing…" follows the duel chat box it labels (user report 2026-11-11, with a screenshot: the line sat at a fixed
+    // 845/394, over the last 9 px of the compact chat box, padding included, so it covered the newest message; it also
+    // missed the box wherever the chat sat elsewhere: action histories off, the adaptive dock). It goes under the box when
+    // nothing there is in the way (the chat input, a profile, a history box), else as a strip over the box's top edge,
+    // which covers the oldest visible lines rather than the latest message. Measured in #duel's own (unscaled) pixels, so
+    // every screen size, zoom and theme (their padding included) gets the box's real edges.
+    const TYPING_HEIGHT = 11, TYPING_OBSTACLES = '.cin_txt,.cin_txt+.textinput,.html_cb,.duel_avatar,.dblite-action-history,.lifepoints,#dblite-next-game';
+    let typingAt = '';
+    function placeTyping(duel) {
+      const parent = typing.offsetParent, chat = rules.offsetBox(duel.querySelector('.cout_txt'), parent);
+      let spot = '';
+      if (chat) {
+        const { left, width } = chat, below = chat.top + chat.height + 1;
+        const inside = rules.boxBlocked({ left, top: below, width, height: TYPING_HEIGHT }, duel.querySelectorAll(TYPING_OBSTACLES), parent);
+        const strip = inside && chatStrip(duel, chat, parent, 13);
+        spot = strip ? `${strip.left}|${strip.top}|${strip.width}|1` : `${left + 2}|${below}|${Math.max(20, width - 4)}|0`;
+      }
+      if (spot === typingAt) return; // Written only on change.
+      typingAt = spot;
+      const [left, top, width, inside] = spot.split('|');
+      Object.assign(typing.style, spot ? { left: `${left}px`, top: `${top}px`, width: `${width}px` } : { left: '', top: '', width: '' });
+      typing.classList.toggle('dblite-chat-typing-inside', inside === '1');
+    }
     function update() {
       if (!window.jQuery) return;
       hookHand();
       const active = inDuel();
+      hookHandTween(active && config.duelLayout === false);
+      clearPileCounts(active);
       if (!active) {
         controls?.remove(); controls = null; sortButton?.remove(); chatButton?.remove(); chatStyle.textContent = ''; chatWheel?.close(); typing?.remove(); typing = null; closeSearch(); typists.clear(); resetOrder();
         document.getElementById('duel')?.classList.toggle('dblite-local-tools', false); return;
@@ -3647,34 +4624,37 @@
           arrange(reconcile(window.player1).slice().sort(handSort));
         });
         sortButton.title = 'Sort by card type, then Level/Rank/Link rating, then name (local only)'; sortButton.className = 'dblite-sort-hand';
-        sortButton.innerHTML = '<svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="3" width="18" height="25" rx="2" fill="var(--dbt-panel)" stroke="var(--dbt-line)"/><rect x="6" y="5" width="18" height="25" rx="2" fill="var(--dbt-panel-2)" stroke="var(--dbt-text)"/><path d="M9 13h8m-8 5h6m-6 5h4M27 7v18m-3-3 3 3 3-3" fill="none" stroke="var(--dbt-accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-        searchButton = makeButton('⌕ Find card', openSearch); searchButton.className = 'dblite-find-card';
+        sortButton.innerHTML = '<svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="3" width="18" height="25" rx="2" fill="var(--ssp-panel)" stroke="var(--ssp-line)"/><rect x="6" y="5" width="18" height="25" rx="2" fill="var(--ssp-panel-2)" stroke="var(--ssp-text)"/><path d="M9 13h8m-8 5h6m-6 5h4M27 7v18m-3-3 3 3 3-3" fill="none" stroke="var(--ssp-accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+        searchButton = makeButton('⌕ Find card', openSearch); searchButton.className = 'dblite-find-card'; searchButton.dataset.icon = '⌕';
         wheelButton = makeButton('', toggleWheel); wheelButton.className = 'dblite-position-wheel-toggle';
-        chatButton = makeButton('💬', openChatWheel); chatButton.className = 'dblite-chat-wheel-button';
+        chatButton =makeButton('💬', openChatWheel); chatButton.className = 'dblite-chat-wheel-button';
         chatButton.title = 'Quick chat: gg, glhf and your deck\'s own messages'; chatButton.setAttribute('aria-label', 'Quick chat');
         searchButton.setAttribute('aria-expanded', 'false'); searchButton.setAttribute('aria-controls', 'dblite-card-search');
         const parent = document.getElementById('avatar1')?.parentElement || document.getElementById('duel_content')?.parentElement || duel;
         controls.append(searchButton, wheelButton); document.body.append(controls); parent.append(sortButton);
-        typing = document.createElement('div'); typing.className = 'dblite-chat-typing'; typing.setAttribute('role', 'status'); parent.append(typing);
+        typing = document.createElement('div'); typing.className = 'dblite-chat-typing'; typing.setAttribute('role', 'status'); parent.append(typing); typingAt = '';
       }
-      if (sortButton.hidden !== !personalHand()) sortButton.hidden = !personalHand();
-      if (sortButton.disabled !== !canOrder()) sortButton.disabled = !canOrder();
+      const mine = personalHand(), orderable = mine && canOrder();
+      if (sortButton.hidden !== !mine) sortButton.hidden = !mine;
+      if (sortButton.disabled !== !orderable) sortButton.disabled = !orderable;
       placeChat();
       // Written only on change: per-tick rewrites restyled the page (phones).
       if (sortButton.getAttribute('aria-label') !== 'Sort hand by type and level') sortButton.setAttribute('aria-label', 'Sort hand by type and level');
       if (searchButton.getAttribute('aria-label') !== 'Find a card') searchButton.setAttribute('aria-label', 'Find a card');
       const wheelOn = !!config.dropWheel, wheelText = wheelOn ? '◎ Wheel' : '⌨ Direct';
       if (wheelButton.textContent !== wheelText) {
-        wheelButton.textContent = wheelText; wheelButton.setAttribute('aria-pressed', String(wheelOn));
+        wheelButton.textContent = wheelText; wheelButton.dataset.icon = wheelText[0]; wheelButton.setAttribute('aria-pressed', String(wheelOn));
         wheelButton.setAttribute('aria-label', `Position wheel ${wheelOn ? 'on' : 'off'}`);
-        wheelButton.title = `${wheelOn ? 'Position wheel on: a drop on an empty zone asks how to play the card.' : 'Position wheel off: a drop plays at once; Shift, Ctrl and Alt choose.'} Click or press ${rules.keyLabel(config.keys.wheel)} to switch.`;
+        // Playtest W1: the label is the current mode; the title says so and names the other one.
+        wheelButton.title = `Drops now: ${wheelOn ? 'Wheel. A drop on an empty zone asks how to play the card.' : directNote().replace(/^Direct: a/, 'Direct. A') + '.'} Click or press ${rules.keyLabel(config.keys.wheel)} to switch to ${wheelOn ? 'Direct' : 'Wheel'}. ? lists every key.`;
       }
       // Only in your own games (Solo or a duel you play); not while watching or in a replay (user, 2026-10-29).
       const noWheel = !config.drag || !window.duelist || !!window.replay;
       if (wheelButton.hidden !== noWheel) wheelButton.hidden = noWheel;
+      placeTools();
       const names = [];
       for (const [p, state] of typists) {
-        if (state.duel !== window.duelId || ![window.player1, window.player2].includes(p) || !window.duel_active) { typists.delete(p); continue; }
+        if (state.duel !== window.duelId || ![window.player1, window.player2].includes(p) || !rules.duelOn()) { typists.delete(p); continue; }
         const bubbles = p.bubbles?.[0], shown = visible(bubbles) && getComputedStyle(bubbles).display !== 'none';
         if (shown) state.seen = true;
         else if (state.seen) { typists.delete(p); continue; }
@@ -3683,13 +4663,14 @@
       const label = names.length ? `••• ${names.join(' & ')} ${names.length === 1 ? 'is' : 'are'} typing…` : '';
       const quiet = !label || !visible(duel.querySelector('.cout_txt')); if (typing.hidden !== quiet) typing.hidden = quiet;
       if (typing.textContent !== label) { typing.textContent = label; typing.title = label; }
+      if (!quiet) placeTyping(duel);
       if (search) {
         const mode = cardSearchMode(), pool = cardSearchPool(mode);
         if (catalog !== window.Cards || catalogSize !== (window.Cards?.length || 0) || searchMode !== mode || searchPool !== pool || searchPoolSize !== (pool?.length || 0)) findCards();
         positionSearch();
       }
     }
-    window.addEventListener('resize', positionSearch);
+    window.addEventListener('resize', positionSearch); window.addEventListener('resize', () => placeTools());
     // Opens Find a card on a name search, e.g. from a quoted name in the card preview.
     // Stats are compared as numbers; '?' only matches '?' (stored as -1 or '?').
     function statsMatch(card, stats) {
@@ -3730,6 +4711,11 @@
       'Move', 'To ST', 'Activate ST', 'Set ST', 'To ATK', 'To DEF', 'Flip', 'Turn face-down',
       'Summon token', 'Remove Token', 'Detach', 'Target card', 'Declare',
       'Die', 'Coin', 'Life points', 'Start turn', 'End turn', 'Enter DP', 'Enter SP', 'Enter M1', 'Enter BP', 'Enter M2', 'Enter EP']);
+    // Spellspeed's own duel view shows its own sending mark and pill for the plays made in it (own-duel.js, PEND_*), so
+    // "Action awaiting confirmation" is for DuelingBook's view only; the heartbeat and connection notices stay for both.
+    const ownView = () => document.documentElement.classList.contains('dblite-own-on');
+    // A player's own frames that answer none of these plays.
+    const CHATTER = /^(?:Typing|Stop typing|Good|Stop good|Thinking|Duel message|Ping|Pong)/;
     const receiptPlay = play => {
       const name = String(play || '').toLowerCase();
       if (name.startsWith('banish')) return /\bfd\b/.test(name) ? 'banish fd' : 'banish';
@@ -3737,8 +4723,12 @@
       if (name === 'activate spell from hand') return 'activate st';
       return name.replace(/ from .+$/, '').replace(/ 2\b/, '');
     };
-    const active = () => !!window.duel_active && !window.replay && !window.resetting && !document.hidden &&
-      !conflict() && visible(document.getElementById('duel'));
+    // Asked on every message sent and received: whether the duel is on screen is read by the tick only (reading it in the send path
+    // forced a layout of the page before the message left, ~4 ms, profiled live); a first ask reads it once.
+    let shownAt = 0, shown = false;
+    const duelShown = (fresh = false) => { if (fresh || !shownAt) { shownAt = Date.now(); shown = visible(document.getElementById('duel')); } return shown; };
+    const active = () => !!rules.duelOn() && !window.replay && !window.resetting && !document.hidden &&
+      !conflict() && duelShown();
     function clear() { pending.length = 0; heartbeat = null; slowUntil = 0; responseTime = 0; if (notice) notice.hidden = true; }
     function sync() {
       const next = active() ? window.websocket : null;
@@ -3768,6 +4758,13 @@
         if (index >= 0) {
           if (now - pending[index].time < 1500) slowUntil = 0;
           pending.splice(0, index + 1);
+        } else if (pending.length && data.username === pending[0].username && !CHATTER.test(data.play) &&
+          !pending.some(item => receiptPlay(item.play) === receiptPlay(data.play))) {
+          // Assumed, not seen live: the server answers a player's plays in order (every play checked in Solo on 2026-11-28
+          // was answered in send order). So an answer of ours under a name none of the waiting plays has (a receipt alias
+          // not listed in receiptPlay) is taken as the answer to the oldest one; a hedge, as no such alias was seen. Only a
+          // play nothing answered may raise the notice (user, 2026-11-28: "it appears too often when it's actually not lagging").
+          pending.shift();
         }
       }
       update();
@@ -3777,6 +4774,7 @@
       // Suspended tabs/system sleep cannot provide a useful latency sample.
       if (now - lastTick > 15000 || now < lastTick) clear();
       lastTick = now;
+      duelShown(true);
       if (!sync()) return;
       const original = window.Send;
       if (typeof original === 'function' && !rules.hasHook(original, wrappedSend)) {
@@ -3786,7 +4784,7 @@
             if (message?.action === 'Heartbeat') { if (heartbeat === null) { heartbeat = Date.now(); pulse = true; } }
             else {
               const play = message?.action === 'Declare' ? 'Declare' : message?.action === 'Duel' ? message.play : null;
-              if (window.duelist && plays.has(play)) {
+              if (window.duelist && plays.has(play) && !ownView()) {
                 item = { play, card: message.card ?? message.id, username: window.player1?.username, time: Date.now() };
                 pending.push(item); if (pending.length > 32) pending.shift();
               }
@@ -3795,8 +4793,9 @@
           try { return original.call(this, message, ...rest); }
           catch (error) { const index = pending.indexOf(item); if (index >= 0) pending.splice(index, 1); if (pulse) heartbeat = null; throw error; }
         };
-        rules.markHook(wrappedSend, original); window.Send = wrappedSend;
+        rules.markHook(wrappedSend, original); Reflect.set(window, 'Send', wrappedSend);
       }
+      if (ownView()) pending.length = 0;
       while (pending.length && now - pending[0].time > 60000) pending.shift();
       let title = '', detail = '';
       if (socket && [2, 3].includes(socket.readyState)) { title = 'Connection interrupted'; detail = 'Waiting for DuelingBook to reconnect.'; }
@@ -3805,7 +4804,7 @@
       } else if (heartbeat !== null && now - heartbeat >= 4000) {
         title = 'Possible lag'; detail = `Waiting for DuelingBook · ${Math.floor((now - heartbeat) / 1000)}s`;
       } else if (slowUntil > now) { title = 'Slow connection'; detail = `Last response took ${(responseTime / 1000).toFixed(1)}s.`; }
-      if (!title) { if (notice) notice.hidden = true; return; }
+      if (!title) { if (notice && !notice.hidden) notice.hidden = true; return; }
       if (!notice) {
         notice = document.createElement('aside'); notice.id = 'dblite-lag-warning';
         const heading = document.createElement('strong'); heading.setAttribute('role', 'status');
@@ -3813,49 +4812,200 @@
       }
       if (notice.firstElementChild.textContent !== title) notice.firstElementChild.textContent = title;
       if (notice.lastElementChild.textContent !== detail) notice.lastElementChild.textContent = detail;
-      notice.hidden = false;
+      if (notice.hidden) notice.hidden = false;
     }
     document.addEventListener('visibilitychange', () => { clear(); lastTick = Date.now(); update(); });
     return { update };
   }
 
+  // DBuddy's themes draw DuelingBook's own buttons with values fixed per theme. Spellspeed's buttons beside them (the Deck
+  // Constructor's Solo row, Find card) take the same look, copied from a native button (user, 2026-11-12).
+  const buttonLook = ['background-color', 'background-image', 'border-color', 'border-radius', 'color', 'text-shadow', 'box-shadow', 'font-family'];
+  let buttonLookState = '';
+  function syncButtonLook(force = false) {
+    const html = document.documentElement, theme = rules.dbuddy().theme, state = `${theme}:${window.currentLabel}`;
+    if (!force && state === buttonLookState) return;
+    buttonLookState = state;
+    const sample = theme && [...document.querySelectorAll('#content .button')].find(node => node.offsetWidth && !node.matches(':hover,.button_down,.button_selected') &&
+      !node.closest('.dblite-solo-launch,.dblite-duel-tools'));
+    html.classList.toggle('dblite-button-look', !!sample);
+    if (!sample) { for (const name of buttonLook) html.style.removeProperty(`--dblite-button-${name}`); return; }
+    const style = getComputedStyle(sample);
+    for (const name of buttonLook) html.style.setProperty(`--dblite-button-${name}`, style.getPropertyValue(name));
+  }
+  rules.onDbuddy?.(() => syncButtonLook(true));
+  // Elo in Rated duels (user, 2026-11-13: players asked where the Elo is; only the profile showed it). DuelingBook
+  // already sends every player's rating with the duel (initPlayers(data): playerN.rating/experience, the text its
+  // hover tip on the avatar shows) and the new ratings when the duel ends (duelOver(data)); startDuel sets the global
+  // rated. Spellspeed reads those, sends nothing, and shows nothing in unrated duels, Solo or replays. At the start
+  // of a Rated duel a short card shows both ratings (once per duel, with Animations on). After it, the Elo is
+  // DuelingBook's own hover tip on the avatar (rating and games played): Spellspeed's avatar badge was removed
+  // (user, 2026-11-16) because it sat over the Profile/Chat hover buttons and made them unclickable.
+  const ELO_INTRO_MS = 2800;
+  let eloHooks = { initPlayers: null, duelOver: null }, eloIntroduced = '', eloIntro = null, eloIntroTimer = 0;
+  function eloRated() { return !!window.rated && !window.replay && !window.solo && !conflict(); }
+  // Streaming mode: DuelingBook censors the names on the avatars; the card does the same.
+  function eloName(name) { name = String(name ?? ''); return window.streaming && typeof window.censor === 'function' ? window.censor(name) : name; }
+  function eloValue(player) { const value = Number(player?.rating); return player && player.rating !== '' && player.rating != null && Number.isFinite(value) ? Math.round(value) : null; }
+  function closeEloIntro() { clearTimeout(eloIntroTimer); eloIntroTimer = 0; eloIntro?.remove(); eloIntro = null; }
+  function showEloIntro(data) {
+    closeEloIntro();
+    // Spectators get no card (user, 2026-11-18): they picked the duel from the Duel Room list, which already shows both
+    // ratings, so the card only repeated them. Duelists see their opponent first, then themselves.
+    if (!window.duelist) return;
+    const duel = document.getElementById('duel'), me = data?.player1;
+    const top = eloValue(data?.player2), bottom = eloValue(data?.player1);
+    if (!duel || top == null || window.tag_duel) return;
+    const card = (who, value, side) => {
+      const box = document.createElement('div'); box.className = 'dblite-elo-side dblite-elo-' + side;
+      const name = document.createElement('span'); name.className = 'dblite-elo-name'; name.textContent = who;
+      const number = document.createElement('b'); number.className = 'dblite-elo-number'; number.textContent = String(value); number.dataset.elo = String(value);
+      box.append(name, number); return box;
+    };
+    eloIntro = document.createElement('div'); eloIntro.className = 'dblite-elo-intro'; eloIntro.setAttribute('role', 'status');
+    const title = document.createElement('div'); title.className = 'dblite-elo-title'; title.textContent = 'Rated duel';
+    const row = document.createElement('div'); row.className = 'dblite-elo-row';
+    row.append(card(eloName(data.player2?.username ?? 'Opponent'), top, 'them'));
+    if (bottom != null && me) { const vs = document.createElement('span'); vs.className = 'dblite-elo-vs'; vs.textContent = 'vs'; row.append(vs, card('You', bottom, 'you')); }
+    eloIntro.append(title, row); duel.append(eloIntro);
+    // The numbers count up to the ratings (skipped with reduced motion and under the Calm preset).
+    if (!reducedMotion?.matches && config.lively && typeof window.requestAnimationFrame === 'function') {
+      const start = performance.now(), numbers = [...eloIntro.querySelectorAll('.dblite-elo-number')], intro = eloIntro;
+      const step = now => {
+        if (eloIntro !== intro) return;
+        const t = Math.min(1, (now - start - 250) / 700), eased = t <= 0 ? 0 : 1 - (1 - t) ** 3;
+        for (const number of numbers) number.textContent = String(Math.round(Number(number.dataset.elo) * eased));
+        if (t < 1) window.requestAnimationFrame(step);
+      };
+      window.requestAnimationFrame(step);
+    }
+    eloIntroTimer = setTimeout(closeEloIntro, ELO_INTRO_MS);
+  }
+  function hookRatedElo() {
+    const wrap = (name, make) => {
+      const original = window[name];
+      if (typeof original !== 'function' || rules.hasHook(original, eloHooks[name])) return;
+      eloHooks[name] = make(original); rules.markHook(eloHooks[name], original); Reflect.set(window, name, eloHooks[name]);
+    };
+    wrap('initPlayers', original => function (data, ...rest) {
+      const result = original.call(this, data, ...rest);
+      try {
+        avatarRatingTick();
+        const key = String(window.duelId ?? data?.id ?? '');
+        if (!eloRated()) closeEloIntro();
+        else if (key && key !== eloIntroduced) { eloIntroduced = key; if (config.animations) showEloIntro(data); }
+      } catch (error) { console.warn('Spellspeed Elo:', error); }
+      return result;
+    });
+    wrap('duelOver', original => function (data, ...rest) {
+      const result = original.call(this, data, ...rest);
+      try { closeEloIntro(); avatarRatingTick(); } catch (error) { console.warn('Spellspeed Elo:', error); }
+      return result;
+    });
+  }
+  // Out of a Rated duel (a replay, Solo, an unrated duel opened another way): no card.
+  function ratedEloTick() {
+    if (!eloRated() && eloIntro) closeEloIntro();
+  }
+  // DuelingBook's rating/experience text on the duel avatars, always shown (user, 2026-11-16) instead of only while
+  // the avatar is hovered. DuelingBook hides it with jQuery hide() and fades it with TweenMax (inline display and
+  // opacity); the CSS rule on .dblite-rating-shown wins over both. Shown wherever DuelingBook's hover would show it:
+  // once initPlayers has written real numbers (not the "rating/rep" placeholder), never the opponent's in Solo
+  // (DuelingBook's showRating skips #avatar2 there). Runs after initPlayers/duelOver and on ticks where the avatars
+  // changed (profilesDirty, also set by the 5 s safety pass), not on every tick.
+  function avatarRatingTick(avatars = document.querySelectorAll('#duel .duel_avatar')) {
+    for (const avatar of avatars) {
+      const text = avatar.querySelector('.rating .rating_txt')?.textContent.trim() ?? '';
+      const show = /^-?\d+\/-?\d+$/.test(text) && !(window.solo && avatar.id === 'avatar2');
+      if (avatar.classList.contains('dblite-rating-shown') !== show) avatar.classList.toggle('dblite-rating-shown', show);
+    }
+  }
   let presentationSafety = 0, profileState = "";
   let profileCensor, profileChat, profileLoader, profileLeave;
-  let profilesDirty = true;
-  const profileObserver = new MutationObserver(records => { if (records.some(record => (record.target.nodeType === 1 ? record.target : record.target.parentElement)?.closest(".duel_avatar"))) profilesDirty = true; });
-  profileObserver.observe(document.body, { subtree: true, childList: true, characterData: true });
+  let profilesDirty = true, profileRoot = null, profileAvatars = [], profileFrame = null;
+  let profileMembershipDirty = false;
+  const onDuelScreen = () => !document.hidden && (!window.currentLabel || /^(duel_start|rps_start|tp_start|siding)/.test(window.currentLabel)) &&
+    (rules.duelOn() || !!window.currentLabel) && visible(document.getElementById('duel'));
+  function collectProfileChanges(records) {
+    for (const record of records) {
+      if (profileAvatars.some(avatar => avatar.contains(record.target))) profilesDirty = true;
+      else if ([...record.addedNodes, ...record.removedNodes].some(node => node.nodeType === 1 &&
+          (node.matches('.duel_avatar') || node.querySelector('.duel_avatar')))) profileMembershipDirty = true;
+    }
+  }
+  const profileObserver = new MutationObserver(records => {
+    if (!window.document) return;
+    collectProfileChanges(records);
+    if ((!profilesDirty && !profileMembershipDirty) || profileFrame !== null || document.hidden) return;
+    profileFrame = requestAnimationFrame(() => { profileFrame = null; if (window.document) syncProfiles(onDuelScreen(), false); });
+  });
+  function syncProfiles(onDuel, safety) {
+    if (document.hidden || !window.jQuery) return;
+    collectProfileChanges(profileObserver.takeRecords());
+    const root = onDuel ? document.getElementById('duel') : null;
+    if (root !== profileRoot || profileMembershipDirty || (root && safety)) {
+      profileObserver.disconnect(); profileRoot = root; profileMembershipDirty = false;
+      profileAvatars = root ? [...root.querySelectorAll('.duel_avatar')] : [];
+      if (root) {
+        const containers = new Set([root, ...profileAvatars.map(avatar => avatar.parentElement)]);
+        for (const node of containers) profileObserver.observe(node, { childList: true });
+        for (const avatar of profileAvatars) profileObserver.observe(avatar, { subtree: true, childList: true, characterData: true });
+      }
+      profilesDirty = true;
+    }
+    if (!onDuel && !profileOrigin) { profileState = ''; return; }
+    const next = [window.duel_active, window.duelist, window.replay, window.unsavedChanges, window.currentLabel, window.username, ...[window.player1, window.player2, window.player3, window.player4].map(p => p?.username)].join('|');
+    if (safety || profilesDirty || next !== profileState || profileOrigin ||
+        profileCensor !== window.censor || profileChat !== window.openPrivateE || profileLoader !== window.loadProfile || profileLeave !== window.leaveDuelRoom) {
+      spectatorProfiles(profileAvatars); if (onDuel) avatarRatingTick(profileAvatars);
+      profilesDirty = false; profileState = next;
+      profileCensor = window.censor; profileChat = window.openPrivateE; profileLoader = window.loadProfile; profileLeave = window.leaveDuelRoom;
+      profileObserver.takeRecords();
+    }
+  }
+  let screenPresentationFrame = null;
+  function queueScreenPresentation() {
+    if (screenPresentationFrame !== null || document.hidden) return;
+    screenPresentationFrame = requestAnimationFrame(() => {
+      screenPresentationFrame = null;
+      if (!window.document || document.hidden || window.DBETTERRebuilding) return;
+      const onDuel = onDuelScreen();
+      layoutRoomRows(false); layoutCardNames(onDuel, false); syncProfiles(onDuel, false);
+    });
+  }
+  let lastDuelScreen = false;
   function tick() {
     if (window.DBETTERRebuilding) return;
+    rules.hookResetOrder?.(window); hookLoginError(); hookSocketClose(); keepAwake(); reportConnection();
+    if (document.hidden) { if (window.currentLabel === 'front_page') resumeReconnect(); return; }
     const safety = Date.now() - presentationSafety >= 5000 || !presentationSafety;
     if (safety) presentationSafety = Date.now();
+    const onDuel = onDuelScreen(), duelChanged = onDuel || lastDuelScreen;
+    lastDuelScreen = onDuel;
     adaptiveLayout();
-    fieldLayers(); replaySpeed();
+    if (onDuel) fieldLayers();
+    if (duelChanged) replaySpeed();
+    if (onDuel || !window.currentLabel || window.currentLabel === 'deck_constructor') footerColours();
     scoutSpacing();
-    skipSiteIntro(); hookLoginError(); watchLoginRetry(); watchDeadEnd(); hookRestack();
+    skipSiteIntro(); watchLoginRetry(); watchDeadEnd(); hookRestack(); hookDuelScreens(); hookRatedElo(); ratedEloTick();
     sounds?.update();
-    document.documentElement.dataset.dbetterTheme = config.theme;
-    document.documentElement.classList.toggle('dbetter-night', config.theme !== 'classic');
-    document.documentElement.classList.toggle('dbetter-dark-boxes', config.darkTextBoxes);
-    document.documentElement.classList.toggle('dblite-hide-declaration-chat', config.hideDeclarationChat && !conflict());
-    document.documentElement.classList.toggle('dblite-hide-screenshot', config.hideScreenshotButton);
-    layoutRoomRows();
-    collectCardNames(cardNameObserver.takeRecords());
-    fitCardNames(dirtyNames);
-    dirtyNames.clear();
-    for (const name of observedNames) if (!name.isConnected) { nameResize?.unobserve(name); observedNames.delete(name); }
-    fitCardNames(observedNames);
-    if (profileObserver.takeRecords().some(record => (record.target.nodeType === 1 ? record.target : record.target.parentElement)?.closest(".duel_avatar"))) profilesDirty = true;
-    if (safety) { roomObserver.disconnect(); roomPresentation(); fitRoomLabels(); roomObserved = null; layoutRoomRows(); fitCardNames(); profilesDirty = true; }
+    if (document.documentElement.dataset.dbetterTheme !== config.theme) document.documentElement.dataset.dbetterTheme = config.theme;
+    // Under the DuelingBook look of the own view its copies of DuelingBook's screen stay plain: no Spellspeed theme on them (db-layout.js).
+    const dbLook = document.documentElement.classList.contains('dblite-own-dblook');
+    document.documentElement.classList.toggle('dbetter-night', config.theme !== 'classic' && !dbLook);
+    document.documentElement.classList.toggle('dbetter-dark-boxes', !!config.darkTextBoxes && !dbLook);
+    document.documentElement.classList.toggle('dblite-hide-declaration-chat', config.hideDeclarationChat && config.actionHistory !== false && !conflict());
+    document.documentElement.classList.toggle('dblite-hide-screenshot', !!config.hideScreenshotButton && !dbLook);
+    layoutRoomRows(true, safety);
+    syncButtonLook(safety);
+    layoutCardNames(onDuel, safety);
     if (!window.jQuery) return;
-    startupRecovery(); recoverImages();
+    startupRecovery(); if (onDuel) recoverImages();
     lagMonitor?.update();
-    autoRps();
-    trackDragEffects(); animations(); replayTimingHooks(); chanceEffects(); cardPreview(); spectatorCounters();
-    const nextProfiles = [window.duel_active, window.duelist, window.replay, window.unsavedChanges, window.currentLabel, window.username, ...[window.player1,window.player2,window.player3,window.player4].map(p => p?.username)].join('|');
-    if (profileCensor !== window.censor || profileChat !== window.openPrivateE || profileLoader !== window.loadProfile || profileLeave !== window.leaveDuelRoom) profilesDirty = true;
-    profileCensor = window.censor; profileChat = window.openPrivateE; profileLoader = window.loadProfile; profileLeave = window.leaveDuelRoom;
-    if (profilesDirty || nextProfiles !== profileState || profileOrigin) { spectatorProfiles(); profilesDirty = false; profileState = nextProfiles; }
-    cardMenus(); syncHandHover(); syncPileHover(); syncFieldHover();
+    syncRps();
+    trackDragEffects(); animations(); replayTimingHooks(); chanceEffects(); cardPreview();
+    syncProfiles(onDuel, safety);
+    if (duelChanged) { spectatorCounters(); cardMenus(); syncHandHover(); syncHandLift(); syncPileHover(); syncFieldHover(); }
     if ([...heldKeys.values()].some(press => !shortcutContext(press))) cancelShortcuts();
     workbench?.update();
     if (gesture && (!canGrab() || window.duelId !== gesture.duelId)) cleanDrag();
@@ -3863,18 +5013,23 @@
   }
   const style = document.createElement('style');
   style.textContent = `
-    .dblite-card-ref{color:var(--dbt-text);text-decoration:underline dotted;text-underline-offset:2px;cursor:pointer}.dblite-card-ref:hover{color:var(--dbt-text);text-decoration-style:solid}#preview_txt .dblite-card-ref{display:inline}.dblite-card-peek{position:fixed;z-index:2147483000;box-sizing:border-box;width:300px;max-height:360px;overflow:hidden;padding:8px 10px;border:1px solid var(--dbt-line,#8a9c9f);border-radius:8px;background:var(--dbt-panel,#1e1e24);color:var(--dbt-text,#eee);box-shadow:0 6px 24px rgba(0,0,0,.55);pointer-events:none;font:13px/1.35 Arial,sans-serif}.dblite-card-peek img{float:left;width:72px;height:72px;margin:0 8px 4px 0;border-radius:4px;object-fit:cover}.dblite-card-peek strong{display:block;font-size:14px}.dblite-card-peek small{display:block;opacity:.75;margin:2px 0 4px}.dblite-card-peek p{clear:both;margin:4px 0 0;white-space:pre-wrap}
+    .dblite-card-ref{color:var(--ssp-text);text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:2px;font-style:italic;cursor:pointer}.dblite-card-ref:hover{color:var(--ssp-text);text-decoration-thickness:2px}#preview_txt .dblite-card-ref{display:inline}.dblite-card-peek{position:fixed;z-index:2147483000;box-sizing:border-box;width:300px;max-height:360px;overflow:hidden;padding:8px 10px;border:1px solid var(--ssp-line,#8a9c9f);border-radius:8px;background:var(--ssp-panel,#1e1e24);color:var(--ssp-text,#eee);box-shadow:0 6px 24px rgba(0,0,0,.55);pointer-events:none;font:13px/1.35 Arial,sans-serif}.dblite-card-peek img{float:left;width:72px;height:72px;margin:0 8px 4px 0;border-radius:4px;object-fit:cover}.dblite-card-peek strong{display:block;font-size:14px}.dblite-card-peek small{display:block;opacity:.75;margin:2px 0 4px}.dblite-card-peek p{clear:both;margin:4px 0 0;white-space:pre-wrap}
     /* Archetype, Access and Starters stay at the bottom of the text box however long the card text (user, 2026-10-28:
        Access seemed missing on a phone, scrolled below the box). The box's own background keeps the text under it hidden. */
-    #preview_txt .dblite-preview-more{display:block!important;position:sticky!important;bottom:-5px;z-index:1;background:inherit;margin-top:.6em;padding-top:.35em;padding-bottom:5px;border-top:1px solid color-mix(in srgb,var(--dbt-accent) 35%,transparent);white-space:normal;font-style:normal}#preview_txt .dblite-preview-more>span{display:block}
+    #preview_txt .dblite-preview-more{display:block!important;position:sticky!important;bottom:-5px;z-index:1;background:inherit;margin-top:.6em;padding-top:.35em;padding-bottom:5px;border-top:1px solid color-mix(in srgb,var(--ssp-accent) 35%,transparent);white-space:normal;font-style:normal}#preview_txt .dblite-preview-more>span{display:block}
+    /* DBuddy's theme pads the card text's scroll area by 20px at the bottom (and makes it 93% opaque): the footer then
+       stuck 20px above the box's edge with effect text showing under it. Under a DBuddy theme the footer is opaque and
+       the area's bottom padding leaves room only for DuelingBook's hidden 8px scrollbar strip. Two ids, as DBuddy's rule. */
+    html.dblite-dbuddy-theme #preview_txt .dblite-preview-more{background:var(--dbt-surface,var(--ssp-panel))!important}
+    html.dblite-dbuddy-theme :is(#duel,#deck_constructor) #preview_txt>:is(.os_viewport,.os-viewport,[data-overlayscrollbars-viewport]):has(.dblite-preview-more){padding-bottom:13px!important}
     /* The Summon Lab breakdown of a result scrolls with the card text, above the footer. */
     #preview_txt .dblite-preview-lab{position:static!important;z-index:auto}#preview_txt .dblite-preview-lab>span[hidden]{display:none}#preview_txt .dblite-preview-lab>.dblite-lab-way{padding-left:.8em}#preview_txt .dblite-preview-lab>.dblite-lab-slot-head{margin-top:.25em}
     #preview_txt>span,#preview_txt .os-viewport>span,#preview_txt .os_viewport>span,#preview_txt .os-content>span{display:block!important;width:100%;box-sizing:border-box;white-space:pre-wrap;float:none!important}
     #field_stats{pointer-events:none;z-index:1!important}#duel.dblite-opening #field_stats{visibility:hidden!important}
     :is(#field,#duel_content) .card.dblite-card-travelling{z-index:2!important}
-    #dblite-replay-rate{position:fixed;left:12px;bottom:12px;z-index:2147483000;display:flex;gap:8px;align-items:center;background:var(--dbt-panel);border:1px solid var(--dbt-line);border-radius:8px;padding:7px 10px;color:var(--dbt-text);font:12px system-ui}
-    #dblite-replay-rate select{background:var(--dbt-input);color:var(--dbt-text);border:1px solid var(--dbt-line);border-radius:5px;padding:4px;font:inherit}#dblite-replay-rate[hidden]{display:none}
-    #duel #dblite-next-game{position:absolute;left:843px;top:407px;width:calc(var(--dblite-history-width,181px) - 9px);height:17px;padding:0 4px;box-sizing:border-box;border:1px solid var(--dbt-line);border-radius:4px;background:var(--dbt-panel);color:var(--dbt-text);font:600 9px/15px 'Segoe UI',sans-serif;cursor:pointer}
+    #dblite-replay-rate{position:fixed;left:12px;bottom:12px;z-index:2147483000;display:flex;gap:8px;align-items:center;background:var(--ssp-panel);border:1px solid var(--ssp-line);border-radius:8px;padding:7px 10px;color:var(--ssp-text);font:12px system-ui}
+    #dblite-replay-rate select{background:var(--ssp-input);color:var(--ssp-text);border:1px solid var(--ssp-line);border-radius:5px;padding:4px;font:inherit}#dblite-replay-rate[hidden]{display:none}
+    #duel #dblite-next-game{position:absolute;left:843px;top:407px;width:calc(var(--dblite-history-width,181px) - 9px);height:17px;padding:0 4px;box-sizing:border-box;border:1px solid var(--ssp-line);border-radius:4px;background:var(--ssp-panel);color:var(--ssp-text);font:600 9px/15px 'Segoe UI',sans-serif;cursor:pointer}
     #duel #dblite-next-game:disabled{opacity:.4;cursor:default}#duel #dblite-next-game[hidden]{display:none!important}
     #duel:has(#dblite-next-game:not([hidden])) #next_game_btn,#duel:has(#dblite-next-game:not([hidden])) #next_game_btn+.button{display:none!important}
     #duel.dblite-opening .lifepoints{visibility:hidden!important}
@@ -3891,50 +5046,81 @@
     #duel.dblite-local-tools :is(#shuffle_btn,#show_hand_btn){top:612px!important;scale:.8;transform-origin:top left}
     #duel.dblite-local-tools #shuffle_btn{left:874px!important}
     #duel.dblite-local-tools #show_hand_btn{left:905px!important}
+    html:not(.dblite-profile-layout) #duel :is(#lifepoints1,#lifepoints2){scale:.82;transform-origin:100% 50%}
+    html:not(.dblite-profile-layout) #duel:not(.dblite-local-tools) #good_btn{left:764px!important}
+    html:not(.dblite-profile-layout) #duel:not(.dblite-local-tools) :is(#shuffle_btn,#show_hand_btn){top:610px!important;scale:.8;transform-origin:0 0}
+    html:not(.dblite-profile-layout) #duel:not(.dblite-local-tools) #shuffle_btn{left:788px!important}
+    html:not(.dblite-profile-layout) #duel:not(.dblite-local-tools) #show_hand_btn{left:815px!important}
+    html:not(.dblite-profile-layout) #duel:not(.dblite-local-tools) .dblite-sort-hand{left:845px!important;top:613px!important;scale:.8;transform-origin:0 0}
+    html:not(.dblite-profile-layout) #duel:not(.dblite-local-tools) :is(#lifepoints1,#lifepoints2){left:870px!important;width:96px!important;transform-origin:0 50%}
+    html:not(.dblite-profile-layout) #duel:not(.dblite-local-tools) :is(#lifepoints1,#lifepoints2) .life_bar{scale:.6 1;transform-origin:0 0}
+    html:not(.dblite-profile-layout) #duel:not(.dblite-local-tools) :is(#lifepoints1,#lifepoints2) .life_border{width:92px!important}
+    html:not(.dblite-profile-layout) #duel:not(.dblite-local-tools) :is(#lifepoints1,#lifepoints2) .life_txt{left:20px!important}
+    html:not(.dblite-profile-layout) #duel .dblite-sort-hand{left:837px!important}
+    html.dbetter-night #duel:not(.dblite-local-tools) :is(#dp,#m1,#m2){scale:.82;transform-origin:100% 50%}
+    html.dbetter-night #duel:not(.dblite-local-tools) :is(#sp,#bp,#ep){scale:.82;transform-origin:0 50%}
+    #duel>.dblite-duel-tools.dblite-tools-board{position:absolute;left:54px;top:542px;bottom:auto;width:48px;height:auto;display:flex;flex-direction:column;gap:3px;z-index:5}
+    #duel>.dblite-tools-board button,#duel>.dblite-tools-board .dblite-find-card{flex:0 0 21px;width:auto;height:21px;padding:0 2px;font-size:9px;line-height:19px;overflow:hidden;text-overflow:ellipsis}
     #duel .dblite-sort-hand{position:absolute;left:843px;top:612px;width:30px;height:30px;padding:0;background:none;border:0;border-radius:3px;scale:.8;transform-origin:top left;cursor:pointer}
     #duel .dblite-sort-hand svg{position:static;width:30px;height:30px;display:block}
-    #duel .dblite-sort-hand:hover{background:var(--dbt-panel-2);filter:drop-shadow(0 0 3px var(--dbt-accent))}
-    #duel .dblite-sort-hand:focus-visible{outline:2px solid var(--dbt-accent)}
+    #duel .dblite-sort-hand:hover{background:var(--ssp-panel-2);filter:drop-shadow(0 0 3px var(--ssp-accent))}
+    #duel .dblite-sort-hand:focus-visible{outline:2px solid var(--ssp-accent)}
     #duel .dblite-sort-hand:disabled{opacity:.4;cursor:default}
     #duel .dblite-sort-hand[hidden]{display:none!important}
-    #duel.dblite-history-layout.dblite-duel-layout .lifepoints{left:var(--dblite-lp-left,var(--dblite-turn-left))!important;width:116px!important;scale:var(--dblite-lp-scale,.62);transform-origin:top left}
-    #duel.dblite-history-layout.dblite-duel-layout .lifepoints .life_bar{transform:scaleX(.695);transform-origin:left center;left:3px!important;top:3px!important;height:24px!important;overflow:hidden}
-    #duel.dblite-history-layout.dblite-duel-layout .lifepoints .life_border{width:111px!important;box-sizing:border-box;height:30px!important}
-    #duel.dblite-history-layout.dblite-duel-layout .lifepoints .life_txt{left:3px!important;top:0!important;width:108px!important;text-align:center!important;font-size:26px;line-height:30px}
+    /* The LP badges line up with the viewing eyes beside them and end at the right edge of the field status boxes above
+       (user, 2026-11-12). --dblite-lp-w is the unscaled badge width: (status right - badge left) / scale + 5 (the bar's
+       right inset); the tops centre the badge (30px x scale) on the eye row (status tops 248/297 + 26, 13px high).
+       DBuddy's themes nudge the native badges by 3px (translate): not in this layout. */
+    #duel.dblite-history-layout.dblite-duel-layout{--dblite-lp-w:167.5;--dblite-lp-top2:273.3px;--dblite-lp-top1:322.3px}
+    #duel.dblite-history-layout.dblite-layout-links{--dblite-lp-w:128.8;--dblite-lp-top2:274.2px;--dblite-lp-top1:323.2px}
+    #duel.dblite-history-layout.dblite-duel-layout .lifepoints{left:var(--dblite-lp-left,var(--dblite-turn-left))!important;width:calc(var(--dblite-lp-w,116) * 1px)!important;scale:var(--dblite-lp-scale,.62);transform-origin:top left;translate:none!important}
+    #duel.dblite-history-layout.dblite-duel-layout .lifepoints .life_bar{transform:scaleX(calc((var(--dblite-lp-w,116) - 11) / 151));transform-origin:left center;left:3px!important;top:3px!important;height:24px!important;overflow:hidden}
+    #duel.dblite-history-layout.dblite-duel-layout .lifepoints .life_border{width:calc((var(--dblite-lp-w,116) - 5) * 1px)!important;box-sizing:border-box;height:30px!important}
+    #duel.dblite-history-layout.dblite-duel-layout .lifepoints .life_txt{left:3px!important;top:0!important;width:calc((var(--dblite-lp-w,116) - 8) * 1px)!important;text-align:center!important;font-size:26px;line-height:30px}
     #duel.dblite-history-layout.dblite-layout-links .lifepoints .life_txt{font-size:28px}
-    #duel.dblite-history-layout.dblite-duel-layout #lifepoints2{top:275px!important}
-    #duel.dblite-history-layout.dblite-duel-layout #lifepoints1{top:326px!important}
+    #duel.dblite-history-layout.dblite-duel-layout #lifepoints2{top:var(--dblite-lp-top2,275px)!important}
+    #duel.dblite-history-layout.dblite-duel-layout #lifepoints1{top:var(--dblite-lp-top1,326px)!important}
     body>.dblite-duel-tools{position:fixed;left:12px;bottom:72px;width:auto;height:32px;display:flex;gap:5px;pointer-events:auto;z-index:1000}.dblite-duel-tools .dblite-find-card{width:132px;flex:0 0 132px}.dblite-duel-tools .dblite-chat-wheel-button{flex:0 0 auto}
-    .dblite-duel-tools button{position:static;flex:1;min-width:0;white-space:nowrap;padding:5px 8px;border:1px solid var(--dbt-line);border-radius:5px;background:var(--dbt-panel-2);color:var(--dbt-text);font:600 12px/18px 'Segoe UI',sans-serif;cursor:pointer}
+    .dblite-duel-tools button{position:static;flex:1;min-width:0;white-space:nowrap;padding:5px 8px;border:1px solid var(--ssp-line);border-radius:5px;background:var(--ssp-panel-2);color:var(--ssp-text);font:600 12px/18px 'Segoe UI',sans-serif;cursor:pointer}
     .dblite-duel-tools button:disabled{opacity:.4;cursor:default}
     .dblite-duel-tools button[hidden],.dblite-chat-typing[hidden]{display:none!important}
-    .dblite-duel-tools .dblite-position-wheel-toggle{flex:0 0 auto}.dblite-duel-tools .dblite-position-wheel-toggle[aria-pressed="true"]{border-color:var(--dbt-accent)}
+    .dblite-duel-tools .dblite-position-wheel-toggle{flex:0 0 auto}.dblite-duel-tools .dblite-position-wheel-toggle[aria-pressed="true"]{border-color:var(--ssp-accent)}
     html.dbetter-touch .dblite-duel-tools .dblite-position-wheel-toggle{display:none}
-    .dblite-quick-note{position:fixed;left:12px;bottom:110px;z-index:2147483000;max-width:min(420px,calc(100vw - 24px));padding:7px 11px;border:1px solid var(--dbt-line);border-radius:8px;background:var(--dbt-panel);color:var(--dbt-text);font:600 12px/1.35 'Segoe UI',sans-serif;box-shadow:0 8px 22px rgba(0,0,0,.4);pointer-events:none}
+    body>.dblite-duel-tools.dblite-tools-column{flex-direction:column;height:auto}.dblite-duel-tools.dblite-tools-column button{flex:0 0 32px;width:auto;height:32px;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis}
+    .dblite-duel-tools.dblite-tools-icons button{padding:0;font-size:0}.dblite-duel-tools.dblite-tools-icons button::before{content:attr(data-icon);font-size:16px;line-height:30px}
+    .dblite-key-sheet{position:fixed;left:50%;top:50%;translate:-50% -50%;z-index:2147483635;width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:auto;box-sizing:border-box;padding:10px 14px 12px;border:1px solid var(--ssp-line);border-radius:10px;background:var(--ssp-panel);color:var(--ssp-text);font:12px/1.35 'Segoe UI',sans-serif;box-shadow:0 12px 32px rgba(0,0,0,.5)}
+    .dblite-key-sheet header{display:flex;align-items:center;justify-content:space-between;margin-bottom:4px}.dblite-key-sheet header strong{font-size:14px}
+    .dblite-key-sheet header button{width:24px;height:24px;padding:0;border:1px solid var(--ssp-line);border-radius:5px;background:var(--ssp-panel-2);color:var(--ssp-text);font:16px/20px 'Segoe UI',sans-serif;cursor:pointer}
+    .dblite-key-sheet h3{margin:8px 0 3px;font:700 11px/1.2 'Segoe UI',sans-serif;text-transform:uppercase;letter-spacing:.04em;color:var(--ssp-accent)}
+    .dblite-key-sheet dl{display:grid;grid-template-columns:max-content 1fr;gap:3px 10px;margin:0}.dblite-key-sheet dt{font-weight:700;white-space:nowrap}.dblite-key-sheet dd{margin:0}
+    .dblite-key-sheet footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}.dblite-key-sheet footer span{opacity:.75}
+    .dblite-key-sheet footer button{padding:4px 10px;border:1px solid var(--ssp-accent);border-radius:5px;background:var(--ssp-panel-2);color:var(--ssp-text);font:600 12px/18px 'Segoe UI',sans-serif;cursor:pointer}
+    .dblite-quick-note{position:fixed;left:12px;bottom:110px;z-index:2147483000;max-width:min(420px,calc(100vw - 24px));padding:7px 11px;border:1px solid var(--ssp-line);border-radius:8px;background:var(--ssp-panel);color:var(--ssp-text);font:600 12px/1.35 'Segoe UI',sans-serif;box-shadow:0 8px 22px rgba(0,0,0,.4);pointer-events:none}
     replay-scout{translate:0 calc(-1px * var(--dblite-scout-lift,0))}
-    #duel .dblite-chat-typing{position:absolute;left:845px;top:394px;width:calc(var(--dblite-history-width,181px) - 4px);height:11px;font:600 8.5px/11px 'Segoe UI',sans-serif;color:var(--dbt-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none}
-    .dbetter-night #duel .dblite-chat-typing{color:var(--dbt-text)}
-    .dblite-card-search{position:fixed;z-index:2147483002;display:flex;flex-direction:column;gap:6px;height:330px;resize:both;overflow:hidden;min-width:100px;min-height:200px;padding:8px;box-sizing:border-box;border:1px solid var(--dbt-line);border-radius:10px;background:var(--dbt-panel);color:var(--dbt-text);font:13px/1.4 'Segoe UI',sans-serif;box-shadow:0 12px 38px #0007}
+    #duel .dblite-chat-typing{position:absolute;left:845px;top:391px;width:calc(var(--dblite-history-width,181px) - 4px);height:11px;font:600 8.5px/11px 'Segoe UI',sans-serif;color:var(--ssp-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none}
+    .dbetter-night #duel .dblite-chat-typing{color:var(--ssp-text)}
+    #duel .dblite-chat-typing.dblite-chat-typing-inside{height:13px;padding:0 3px;box-sizing:border-box;border-radius:3px;background:var(--ssp-panel);line-height:13px;z-index:2;box-shadow:0 1px 3px #0005}
+    .dblite-card-search{position:fixed;z-index:2147483002;display:flex;flex-direction:column;gap:6px;height:330px;resize:both;overflow:hidden;min-width:100px;min-height:200px;padding:8px;box-sizing:border-box;border:1px solid var(--ssp-line);border-radius:10px;background:var(--ssp-panel);color:var(--ssp-text);font:13px/1.4 'Segoe UI',sans-serif;box-shadow:0 12px 38px #0007}
     .dblite-card-search *{position:static;box-sizing:border-box}
     .dblite-card-search header{display:flex;align-items:center;gap:4px;flex-shrink:0;padding:0;margin:0}
     .dblite-card-search header button{flex:0 0 auto;padding:0 4px;font-size:18px;line-height:1;color:inherit;background:transparent;border:0;cursor:pointer}
     .dblite-search-filters{display:flex;flex-wrap:wrap;gap:4px;flex-shrink:0}
-    .dblite-search-fields{display:flex;flex:1 1 auto;gap:2px;flex-shrink:0;padding:2px;border-radius:5px;background:var(--dbt-input)}
-    .dblite-search-fields button{flex:1;padding:2px 3px;border:0;border-radius:3px;color:var(--dbt-text);background:transparent;font:600 10px 'Segoe UI',sans-serif;cursor:pointer}
-    .dblite-search-fields button[aria-pressed="true"]{background:var(--dbt-input);color:var(--dbt-text)}
-    .dblite-search-fields button:focus-visible{outline:2px solid var(--dbt-accent)}
-    .dblite-card-search input{flex:1 1 auto;min-width:0;width:100%;padding:5px 7px;border:1px solid var(--dbt-line);border-radius:5px;background:var(--dbt-input);color:var(--dbt-text);font:inherit}
-    .dblite-card-search .dblite-search-count{margin:0;color:var(--dbt-muted);font-size:10px;line-height:1.2;flex-shrink:0}
+    .dblite-search-fields{display:flex;flex:1 1 auto;gap:2px;flex-shrink:0;padding:2px;border-radius:5px;background:var(--ssp-input)}
+    .dblite-search-fields button{flex:1;padding:2px 3px;border:0;border-radius:3px;color:var(--ssp-text);background:transparent;font:600 10px 'Segoe UI',sans-serif;cursor:pointer}
+    .dblite-search-fields button[aria-pressed="true"]{background:var(--ssp-input);color:var(--ssp-text)}
+    .dblite-search-fields button:focus-visible{outline:2px solid var(--ssp-accent)}
+    .dblite-card-search input{flex:1 1 auto;min-width:0;width:100%;padding:5px 7px;border:1px solid var(--ssp-line);border-radius:5px;background:var(--ssp-input);color:var(--ssp-text);font:inherit}
+    .dblite-card-search .dblite-search-count{margin:0;color:var(--ssp-muted);font-size:10px;line-height:1.2;flex-shrink:0}
     .dblite-search-results{overflow:auto;min-height:0;overscroll-behavior:contain}
-    .dblite-search-result{display:block;width:100%;padding:5px 6px;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--dbt-line);color:inherit;font:600 12px/1.4 'Segoe UI',sans-serif;cursor:pointer}
-    .dblite-search-result:has(.dblite-search-art){display:grid;grid-template-columns:34px 1fr;column-gap:8px;align-items:center}.dblite-search-art{order:-1;grid-row:span 2;width:34px;height:34px;border-radius:4px;object-fit:cover;background:var(--dbt-panel)}
-    .dblite-search-result small{display:block;font-weight:400;font-size:10px;color:var(--dbt-muted)}
-    .dblite-search-result:hover,.dblite-search-result:focus-visible{background:var(--dbt-panel-2);outline:1px solid var(--dbt-accent);outline-offset:-1px}
-    .dblite-hand-insert{position:absolute;width:3px;border-radius:3px;background:var(--dbt-accent);box-shadow:0 0 6px var(--dbt-accent);pointer-events:none}
+    .dblite-search-result{display:block;width:100%;padding:5px 6px;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--ssp-line);color:inherit;font:600 12px/1.4 'Segoe UI',sans-serif;cursor:pointer}
+    .dblite-search-result:has(.dblite-search-art){display:grid;grid-template-columns:34px 1fr;column-gap:8px;align-items:center}.dblite-search-art{order:-1;grid-row:span 2;width:34px;height:34px;border-radius:4px;object-fit:cover;background:var(--ssp-panel)}
+    .dblite-search-result small{display:block;font-weight:400;font-size:10px;color:var(--ssp-muted)}
+    .dblite-search-result:hover,.dblite-search-result:focus-visible{background:var(--ssp-panel-2);outline:1px solid var(--ssp-accent);outline-offset:-1px}
+    .dblite-hand-insert{position:absolute;width:3px;border-radius:3px;background:var(--ssp-accent);box-shadow:0 0 6px var(--ssp-accent);pointer-events:none}
     .dblite-chance-native{visibility:hidden!important}
     .dblite-hide-declaration-chat #duel .cout_txt .dblite-declaration-chat{display:none!important}
     .dblite-hide-screenshot #screenshot_btn{display:none!important}
-    .dblite-chance{position:fixed;z-index:2147483001;width:160px;pointer-events:none;color:var(--dbt-text);font:13px/1.4 system-ui,sans-serif;text-align:center}
+    .dblite-chance{position:fixed;z-index:2147483001;width:160px;pointer-events:none;color:var(--ssp-text);font:13px/1.4 system-ui,sans-serif;text-align:center}
     .dblite-chance *{box-sizing:border-box;pointer-events:none}
     .dblite-chance-stage{position:relative!important;height:116px;perspective:550px;display:grid;place-items:center}
     .dblite-chance-stage:before{content:'';position:absolute;width:80px;height:18px;bottom:5px;left:40px;border-radius:50%;background:radial-gradient(ellipse,#0005,transparent 70%)}
@@ -3952,30 +5138,54 @@
     .dblite-coin-face.heads{transform:translateZ(3px)}
     .dblite-coin-face.tails{transform:rotateY(180deg) translateZ(3px);background:radial-gradient(circle at 30% 25%,#f4edcd,#cebb83 60%,#988049)}
     .dblite-coin-edge{position:absolute!important;inset:1px;border-radius:50%;background:#ad813e;border:1px dashed #e3bd72}
-    .dblite-chance-caption{position:relative!important;padding:7px 14px;background:var(--dbt-panel);border:1px solid var(--dbt-line);border-radius:10px;animation:dblite-chance-result .18s .86s both}
-    .dblite-chance-caption span,.dblite-chance-caption strong{position:static!important;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dblite-chance-caption span{font-size:11px;color:var(--dbt-muted)}.dblite-chance-caption strong{font-size:17px;letter-spacing:.02em}
+    .dblite-chance-caption{position:relative!important;padding:7px 14px;background:var(--ssp-panel);border:1px solid var(--ssp-line);border-radius:10px;animation:dblite-chance-result .18s .86s both}
+    .dblite-chance-caption span,.dblite-chance-caption strong{position:static!important;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dblite-chance-caption span{font-size:11px;color:var(--ssp-muted)}.dblite-chance-caption strong{font-size:17px;letter-spacing:.02em}
     @keyframes dblite-die-tumble{0%{transform:translate(-85px,-60px) rotateX(calc(var(--rx) + 620deg)) rotateY(calc(var(--ry) + 450deg)) rotateZ(-70deg)}45%{transform:translate(12px,-25px) rotateX(calc(var(--rx) + 210deg)) rotateY(calc(var(--ry) + 170deg)) rotateZ(30deg)}76%{transform:translate(-3px,4px) rotateX(calc(var(--rx) + 20deg)) rotateY(calc(var(--ry) + 15deg))}90%{transform:translate(1px,-3px) rotateX(var(--rx)) rotateY(var(--ry))}100%{transform:translate(0,0) rotateX(var(--rx)) rotateY(var(--ry))}}
     @keyframes dblite-coin-toss{0%{transform:translateY(55px) rotateY(calc(var(--ry) - 1260deg)) rotateZ(-20deg)}38%{transform:translateY(-45px) rotateY(calc(var(--ry) - 720deg)) rotateZ(10deg)}69%{transform:translateY(4px) rotateY(var(--ry)) rotateZ(-8deg)}80%{transform:translateY(-8px) rotateY(var(--ry)) rotateZ(5deg)}89%{transform:translateY(1px) rotateY(var(--ry)) rotateZ(-2deg)}100%{transform:translateY(0) rotateY(var(--ry))}}
     @keyframes dblite-chance-result{from{opacity:0;translate:0 4px}to{opacity:1;translate:0 0}}
     @media(prefers-reduced-motion:reduce){.dblite-chance .dblite-chance-object,.dblite-chance-caption{animation:none!important}}
     /* Native Special Summon layers already sit behind the field cards. */
-    #profile_viewer .dblite-return-game{position:absolute;left:210px;top:606px;z-index:10;width:150px;height:30px;border:1px solid var(--dbt-line);border-radius:5px;background:var(--dbt-panel);color:var(--dbt-text);font:600 14px/24px 'Segoe UI',Arial,sans-serif;cursor:pointer}
-    .dblite-profile-picture{cursor:pointer}.dblite-profile-picture:focus-visible{outline:2px solid var(--dbt-accent);outline-offset:2px}
-    .dblite-profile-feedback{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);max-width:500px;padding:12px 18px;background:var(--dbt-panel);color:var(--dbt-text);border:1px solid var(--dbt-line);border-radius:6px;z-index:999999;font:14px/1.5 system-ui}
-    #duel .duel_avatar :is(.dblite-profile-button,.dblite-chat-button){position:absolute;left:auto;right:8px;bottom:auto;top:8px;z-index:4;width:68px;height:25px;padding:3px 6px;border:1px solid var(--dbt-line);border-radius:5px;background:var(--dbt-panel-2);color:var(--dbt-text);font:600 11px/17px 'Segoe UI',Arial,sans-serif;cursor:pointer;opacity:0;pointer-events:none}
+    #profile_viewer .dblite-return-game{position:absolute;left:210px;top:606px;z-index:10;width:150px;height:30px;border:1px solid var(--ssp-line);border-radius:5px;background:var(--ssp-panel);color:var(--ssp-text);font:600 14px/24px 'Segoe UI',Arial,sans-serif;cursor:pointer}
+    .dblite-profile-picture{cursor:pointer}.dblite-profile-picture:focus-visible{outline:2px solid var(--ssp-accent);outline-offset:2px}
+    .dblite-profile-feedback{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);max-width:500px;padding:12px 18px;background:var(--ssp-panel);color:var(--ssp-text);border:1px solid var(--ssp-line);border-radius:6px;z-index:999999;font:14px/1.5 system-ui}
+    #duel .duel_avatar :is(.dblite-profile-button,.dblite-chat-button){position:absolute;left:auto;right:8px;bottom:auto;top:8px;z-index:4;width:68px;height:25px;padding:3px 6px;border:1px solid var(--ssp-line);border-radius:5px;background:var(--ssp-panel-2);color:var(--ssp-text);font:600 11px/17px 'Segoe UI',Arial,sans-serif;cursor:pointer;opacity:0;pointer-events:none}
     #duel .duel_avatar .dblite-chat-button{right:81px;width:54px}
+    /* DuelingBook's rating/experience text, shown without hovering; clicks go through it to the avatar and its buttons.
+       No visibility override: the avatar's own visibility:hidden (night.css, while its layout settles) must hide it too. */
+    #duel .duel_avatar.dblite-rating-shown .rating .rating_txt{display:block!important;opacity:1!important;pointer-events:none}
+    /* Elo in Rated duels: the opening card (the avatars keep DuelingBook's own hover tip). DuelingBook places every
+       span and div inside #duel absolutely: the card lays out its own parts. */
+    #duel .dblite-elo-intro *{position:static!important;left:auto!important;top:auto!important;margin:0}
+    #duel .dblite-elo-intro{position:absolute;left:50%;top:38%;z-index:60;transform:translate(-50%,-50%);min-width:300px;padding:14px 22px 16px;border:1px solid var(--ssp-accent);border-radius:12px;background:var(--ssp-panel);color:var(--ssp-text);font:14px/1.3 'Segoe UI',Arial,sans-serif;text-align:center;box-shadow:0 10px 36px #000b,0 0 0 1px #0006;pointer-events:none;animation:dblite-elo-intro 2.8s ease both}
+    #duel .dblite-elo-title{margin-bottom:10px;color:var(--ssp-accent);font-size:11px;font-weight:800;letter-spacing:.22em;text-transform:uppercase}
+    #duel .dblite-elo-row{display:flex;align-items:center;justify-content:center;gap:18px}
+    #duel .dblite-elo-side{display:flex;flex-direction:column;align-items:center;min-width:100px;animation:dblite-elo-side .45s .1s ease-out both}
+    #duel .dblite-elo-you{animation-name:dblite-elo-side-right}
+    #duel .dblite-elo-name{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;opacity:.85}
+    #duel .dblite-elo-number{font-size:32px;line-height:38px;font-weight:800;font-variant-numeric:tabular-nums}
+    #duel .dblite-elo-vs{color:var(--ssp-accent);font-size:12px;font-weight:800;text-transform:uppercase;opacity:.8}
+    @keyframes dblite-elo-intro{0%{opacity:0;transform:translate(-50%,-50%) scale(.92)}9%{opacity:1;transform:translate(-50%,-50%) scale(1)}84%{opacity:1;transform:translate(-50%,-50%) scale(1)}100%{opacity:0;transform:translate(-50%,-56%) scale(.98)}}
+    @keyframes dblite-elo-side{from{opacity:0;translate:-18px 0}to{opacity:1;translate:0 0}}
+    @keyframes dblite-elo-side-right{from{opacity:0;translate:18px 0}to{opacity:1;translate:0 0}}
+    @media(prefers-reduced-motion:reduce){#duel .dblite-elo-intro,#duel .dblite-elo-side{animation:none!important}}
+    html.dblite-calm #duel .dblite-elo-intro,html.dblite-calm #duel .dblite-elo-side{animation:none!important}
     #duel .duel_avatar:hover :is(.dblite-profile-button,.dblite-chat-button),#duel .duel_avatar:focus-within :is(.dblite-profile-button,.dblite-chat-button){opacity:1;pointer-events:auto}
-    #duel :is(.dblite-profile-button,.dblite-chat-button):focus-visible{outline:2px solid var(--dbt-accent);outline-offset:2px;opacity:1;pointer-events:auto}
+    #duel :is(.dblite-profile-button,.dblite-chat-button):focus-visible{outline:2px solid var(--ssp-accent);outline-offset:2px;opacity:1;pointer-events:auto}
     /* Touch screens: a tap on the avatar opens these at full size (avatarMenu); the miniature ones stay hidden. */
     html.dbetter-touch #duel .duel_avatar :is(.dblite-profile-button,.dblite-chat-button){display:none}
-    .dblite-avatar-menu{position:fixed;z-index:2147483600;display:flex;flex-direction:column;gap:8px;padding:8px;border:1px solid var(--dbt-line);border-radius:10px;background:var(--dbt-panel);box-shadow:0 8px 28px #000a}
-    .dblite-avatar-menu button{min-width:120px;min-height:40px;padding:0 14px;border:1px solid var(--dbt-line);border-radius:8px;background:var(--dbt-input);color:var(--dbt-text);font:600 15px system-ui,sans-serif;cursor:pointer}
+    .dblite-avatar-menu{position:fixed;z-index:2147483600;display:flex;flex-direction:column;gap:8px;padding:8px;border:1px solid var(--ssp-line);border-radius:10px;background:var(--ssp-panel);box-shadow:0 8px 28px #000a}
+    .dblite-avatar-menu button{min-width:120px;min-height:40px;padding:0 14px;border:1px solid var(--ssp-line);border-radius:8px;background:var(--ssp-input);color:var(--ssp-text);font:600 15px system-ui,sans-serif;cursor:pointer}
     html.dblite-hide-spiral :is(#ss_glow,#ss_spiral)>img{visibility:hidden!important}
     .dblite-summon-motion :is(#ss_glow,#ss_spiral){pointer-events:none}
     .dblite-summon-motion :is(#ss_glow,#ss_spiral)>img{visibility:hidden}
     .dblite-summon-motion :is(#ss_glow,#ss_spiral)::before{content:"";position:absolute;inset:0;box-sizing:border-box;padding:2px;border-radius:50%;background:linear-gradient(to bottom,var(--dblite-summon-color,#b0f2dc) 40%,var(--dblite-summon-secondary,#b0f2dc) 60%);mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);mask-composite:exclude}
     .dblite-summon-motion :is(#ss_glow,#ss_spiral){filter:drop-shadow(0 -2px 3px var(--dblite-summon-color,#b0f2dc)) drop-shadow(0 2px 3px var(--dblite-summon-secondary,#b0f2dc))}
     .dblite-summon-motion #ss_spiral::before{inset:5px;padding:1px;opacity:.8}
+    html.dblite-refined-effects :is(#ss_glow,#ss_spiral){pointer-events:none}
+    html.dblite-refined-effects :is(#ss_glow,#ss_spiral)>img{opacity:.8;filter:drop-shadow(0 0 3px var(--dblite-summon-color,#fff)) drop-shadow(0 0 7px var(--dblite-summon-secondary,#fff))}
+    html.dblite-refined-effects :is(#spark>svg[style],.dblite-native-spark>svg,#shine>svg){filter:brightness(.85) saturate(.9);animation:dblite-refined-flash .95s ease-in-out both}
+    @keyframes dblite-refined-flash{0%{opacity:0}18%{opacity:.8}65%{opacity:.8}100%{opacity:0}}
+    @media(prefers-reduced-motion:reduce){html.dblite-refined-effects :is(#spark>svg[style],.dblite-native-spark>svg,#shine>svg){animation:none;opacity:.6}}
     #field .dblite-move-summon{position:absolute;width:0;height:0;pointer-events:none}
     #field .dblite-move-summon i{position:absolute;left:-46px;top:-29px;width:92px;height:58px;box-sizing:border-box;padding:2px;border-radius:50%;background:linear-gradient(var(--dblite-summon-color) 40%,var(--dblite-summon-secondary) 60%);mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);mask-composite:exclude;filter:drop-shadow(0 0 4px var(--dblite-summon-color));animation:dblite-move-summon .8s cubic-bezier(.2,.7,.3,1) both;pointer-events:none}
     #field .dblite-move-summon i+i{padding:1px;animation-delay:.08s}
@@ -3988,70 +5198,84 @@
     #choose_zones_lbl{opacity:0;pointer-events:none}
     #choose_zones_cb:is(:hover,:focus-visible)~#choose_zones_lbl{opacity:1}
     #choose_zones:has(#choose_zones_cb:is(:hover,:focus-visible)) .background{width:110px!important}
-    :is(#field,#duel_content) .card.dblite-hand-card{translate:0 0;transition:translate var(--dblite-motion-fast,140ms) cubic-bezier(.22,.61,.36,1)}
+    /* will-change keeps each hand card on its own layer (user, 2026-11-11): without it Chrome made a layer for each
+       lift and dropped it after, and redrawing the large card into the new layer left it blank for a frame or two
+       (a screen recording showed a hand card vanish for 2 frames when the pointer crossed it quickly). */
+    :is(#field,#duel_content) .card.dblite-hand-card{translate:0 0;will-change:translate;transition:translate var(--dblite-motion-fast,140ms) cubic-bezier(.22,.61,.36,1)}
     :is(#field,#duel_content) .card.dblite-hand-raised{translate:0 -8px;z-index:1000!important}
     /* Native hand cards live in #duel_content .cards, beside #field. Their
        content is centered with translate(-50%,-50%), so extend that hit area. */
     :is(#field,#duel_content) .card.dblite-hand-raised>.content::after{content:"";position:absolute;left:0;top:100%;width:100%;height:55px;pointer-events:auto}
     @media(prefers-reduced-motion:reduce){:is(#field,#duel_content) .card.dblite-hand-card{translate:none!important;transition:none}}
+    :is(#field,#duel_content) .card.dblite-hand-lift{translate:0 calc(-1 * var(--dblite-hand-lift,0px))}
+    :is(#field,#duel_content) .card.dblite-hand-lift.dblite-hand-raised{translate:0 calc(-8px - var(--dblite-hand-lift,0px))}
+    @media(prefers-reduced-motion:reduce){:is(#field,#duel_content) .card.dblite-hand-lift{translate:0 calc(-1 * var(--dblite-hand-lift,0px))!important}}
     :is(#field,#duel_content) .card.dblite-pile-card{translate:0 0;transition:translate var(--dblite-motion-fast,140ms) cubic-bezier(.22,.61,.36,1)}
     :is(#field,#duel_content) .card.dblite-pile-raised{translate:0 -5px;filter:brightness(1.05) drop-shadow(0 5px 7px #0006)}
     @media(prefers-reduced-motion:reduce){:is(#field,#duel_content) .card.dblite-pile-card{translate:none!important;transition:none}}
-    #dblite-card-link{position:absolute;z-index:1;transform-origin:bottom left;white-space:nowrap;background:var(--dbt-panel);color:var(--dbt-text);border:1px solid var(--dbt-line);border-radius:3px;padding:0 4px;font:600 9px/1.5 system-ui;text-decoration:none;opacity:.85}#dblite-card-link:hover{opacity:1}
-    #dblite-card-link[hidden]{display:none!important}#dblite-card-link:hover{background:var(--dbt-panel-2)}#dblite-card-link:focus-visible{outline:2px solid white}
-    #dblite-replay,#dblite-status{position:fixed;z-index:2147483646;right:16px;bottom:16px;padding:10px 16px;border:1px solid var(--dbt-line);border-radius:8px;background:var(--dbt-panel);color:var(--dbt-text);font:14px/1.4 system-ui,sans-serif;text-decoration:none;box-shadow:0 4px 18px #0005}
+    #dblite-card-link{position:absolute;z-index:1;transform-origin:bottom left;white-space:nowrap;background:var(--ssp-panel);color:var(--ssp-text);border:1px solid var(--ssp-line);border-radius:3px;padding:0 4px;font:600 9px/1.5 system-ui;text-decoration:none;opacity:.85}#dblite-card-link:hover{opacity:1}
+    #dblite-card-link[hidden]{display:none!important}#dblite-card-link:hover{background:var(--ssp-panel-2)}#dblite-card-link:focus-visible{outline:2px solid white}
+    #dblite-replay,#dblite-status{position:fixed;z-index:2147483646;right:16px;bottom:16px;padding:10px 16px;border:1px solid var(--ssp-line);border-radius:8px;background:var(--ssp-panel);color:var(--ssp-text);font:14px/1.4 system-ui,sans-serif;text-decoration:none;box-shadow:0 4px 18px #0005}
     #dblite-status{bottom:66px;max-width:320px;pointer-events:none}
-    .dblite-login-retry{position:fixed;z-index:2147483646;left:50%;top:24px;translate:-50% 0;width:min(420px,calc(100vw - 32px));box-sizing:border-box;padding:14px 16px;border:1px solid var(--dbt-line);border-radius:10px;background:var(--dbt-panel);color:var(--dbt-text);font:14px/1.4 system-ui,sans-serif;box-shadow:0 8px 28px #0007}
-    .dblite-login-retry strong{display:block;font-size:15px;margin-bottom:4px}.dblite-login-retry p{margin:0 0 10px;color:var(--dbt-muted)}
-    .dblite-login-retry div{display:flex;gap:8px}.dblite-login-retry .dblite-login-close{flex:2;background:var(--dbt-accent);color:var(--dbt-on-accent);border-color:var(--dbt-accent);font-weight:600}.dblite-login-retry button:disabled{opacity:.5;cursor:wait}.dblite-login-retry button{flex:1;min-height:36px;border:1px solid var(--dbt-line);border-radius:6px;background:var(--dbt-input);color:var(--dbt-text);font:inherit;cursor:pointer}
-    #dblite-lag-warning{position:fixed;z-index:2147483646;top:16px;right:16px;max-width:calc(100vw - 32px);box-sizing:border-box;padding:10px 14px;border:1px solid var(--dbt-line);border-left:4px solid var(--dbt-line);border-radius:9px;background:var(--dbt-panel);color:var(--dbt-text);box-shadow:0 5px 20px #0005;font:12px/1.4 'Segoe UI',sans-serif;pointer-events:none}
+    .dblite-key-clash{position:fixed;z-index:2147483646;right:16px;bottom:66px;width:min(340px,calc(100vw - 32px));box-sizing:border-box;padding:10px 34px 12px 14px;border:1px solid var(--ssp-line);border-radius:8px;background:var(--ssp-panel);color:var(--ssp-text);font:14px/1.4 system-ui,sans-serif;box-shadow:0 4px 18px #0005}
+    html.dblite-dbuddy .dblite-key-clash{bottom:78px;z-index:2147482646}
+    .dblite-key-clash p{margin:0 0 8px}.dblite-key-clash .dblite-key-clash-other{margin:8px 0 0;color:var(--ssp-muted);font-size:12.5px}
+    .dblite-key-clash-fix{display:block;width:100%;padding:6px 10px;border:0;border-radius:6px;background:var(--ssp-accent);color:var(--ssp-on-accent);font:600 13.5px/1.3 system-ui,sans-serif;cursor:pointer}
+    .dblite-key-clash-fix:hover{filter:brightness(1.08)}.dblite-key-clash-fix:focus-visible,.dblite-key-clash-close:focus-visible{outline:2px solid var(--ssp-text);outline-offset:2px}
+    .dblite-key-clash-close{position:absolute;right:6px;top:4px;width:24px;height:24px;padding:0;border:0;background:none;color:var(--ssp-muted);font:18px/1 system-ui,sans-serif;cursor:pointer}.dblite-key-clash-close:hover{color:var(--ssp-text)}
+    .dblite-login-retry{position:fixed;z-index:2147483646;left:50%;top:24px;translate:-50% 0;width:min(420px,calc(100vw - 32px));box-sizing:border-box;padding:14px 16px;border:1px solid var(--ssp-line);border-radius:10px;background:var(--ssp-panel);color:var(--ssp-text);font:14px/1.4 system-ui,sans-serif;box-shadow:0 8px 28px #0007}
+    .dblite-login-retry strong{display:block;font-size:15px;margin-bottom:4px}.dblite-login-retry p{margin:0 0 10px;color:var(--ssp-muted)}
+    .dblite-login-retry div{display:flex;gap:8px}.dblite-login-retry .dblite-login-close{flex:2;background:var(--ssp-accent);color:var(--ssp-on-accent);border-color:var(--ssp-accent);font-weight:600}.dblite-login-retry button:disabled{opacity:.5;cursor:wait}.dblite-login-retry button{flex:1;min-height:36px;border:1px solid var(--ssp-line);border-radius:6px;background:var(--ssp-input);color:var(--ssp-text);font:inherit;cursor:pointer}
+    #dblite-lag-warning{position:fixed;z-index:2147483646;top:16px;right:16px;max-width:calc(100vw - 32px);box-sizing:border-box;padding:10px 14px;border:1px solid var(--ssp-line);border-left:4px solid var(--ssp-line);border-radius:9px;background:var(--ssp-panel);color:var(--ssp-text);box-shadow:0 5px 20px #0005;font:12px/1.4 'Segoe UI',sans-serif;pointer-events:none}
     #dblite-lag-warning[hidden]{display:none!important}
-    #dblite-lag-warning :is(strong,span){position:static;display:block}#dblite-lag-warning strong{font-size:13px}#dblite-lag-warning span{margin-top:2px;color:var(--dbt-text)}
+    #dblite-lag-warning :is(strong,span){position:static;display:block}#dblite-lag-warning strong{font-size:13px}#dblite-lag-warning span{margin-top:2px;color:var(--ssp-text)}
     #dblite-replay[hidden],#dblite-status[hidden],.dblite-drop[hidden]{display:none!important}
-    #dblite-replay:hover{background:var(--dbt-panel-2)}#dblite-replay:focus-visible{outline:3px solid white}
-    #dblite-vfx-volume{position:fixed;display:flex;align-items:center;gap:6px;width:124px;height:24px;z-index:1000;color:var(--dbt-text);font:600 10px/16px 'Segoe UI',sans-serif}
-    #dblite-vfx-volume input{position:static;width:92px;min-width:0;margin:0;accent-color:var(--dbt-accent);cursor:pointer}
+    #dblite-replay:hover{background:var(--ssp-panel-2)}#dblite-replay:focus-visible{outline:3px solid white}
+    #dblite-vfx-volume{position:fixed;display:flex;align-items:center;gap:6px;width:124px;height:24px;z-index:1000;color:var(--ssp-text);font:600 10px/16px 'Segoe UI',sans-serif}
+    #dblite-vfx-volume input{position:static;width:92px;min-width:0;margin:0;accent-color:var(--ssp-accent);cursor:pointer}
     #dblite-vfx-volume[hidden]{display:none!important}
+    #dblite-vfx-volume.dblite-vfx-popover input{width:84px}
+    :is(#content,#duel)>#dblite-vfx-volume.dblite-vfx-board{position:absolute;left:950px!important;top:614px!important;width:44px;height:22px;z-index:5;font-size:0}
+    :is(#content,#duel)>#dblite-vfx-volume.dblite-vfx-board input{width:44px}
+    #dblite-vfx-volume.dblite-vfx-popover{box-sizing:border-box;padding:0 6px;border:1px solid var(--ssp-border,#fff3);border-radius:6px;background:var(--ssp-panel,#15181ef2);box-shadow:0 2px 8px #0008}
     :is(#field,#duel_content) .card.dblite-field-card{transition:translate 120ms ease-out}
     html:not(.dblite-dragging) :is(#field,#duel_content) .card.dblite-field-card:hover{translate:0 -2px}
     @media(prefers-reduced-motion:reduce){:is(#field,#duel_content) .card.dblite-field-card{transition:none;translate:none!important}}
     #dblite-drag-layer{position:fixed;inset:0;z-index:2147483647;pointer-events:none}
-    .dblite-ring{position:fixed;z-index:2147483646;color:var(--dbt-text);filter:drop-shadow(0 8px 16px #0009);animation:dblite-ring-in 120ms ease-out}
+    .dblite-ring{position:fixed;z-index:2147483646;color:var(--ssp-text);filter:drop-shadow(0 8px 16px #0009);animation:dblite-ring-in 120ms ease-out}
     .dblite-ring svg{display:block;overflow:visible}.dblite-ring *{box-sizing:border-box}
-    .dblite-ring-item{cursor:pointer;outline:none}.dblite-ring-item path{fill:var(--dbt-panel);stroke:var(--dbt-accent);stroke-width:1}
-    .dblite-ring-item:hover path,.dblite-ring-item:focus-visible path{fill:var(--dbt-panel-2);stroke:var(--dbt-accent)}.dblite-ring-item:active path{fill:var(--dbt-input)}
-    .dblite-ring-item text{fill:var(--dbt-text);font:600 14px 'Segoe UI',system-ui,sans-serif;text-anchor:middle;pointer-events:none}.dblite-ring-item .dblite-ring-sub{font-size:10px;font-weight:400;fill:var(--dbt-text)}
-    .dblite-ring-close{position:absolute;padding:0;border:1px solid var(--dbt-line);border-radius:50%;background:var(--dbt-panel);color:var(--dbt-text);font:22px/1 system-ui;cursor:pointer}
+    .dblite-ring-item{cursor:pointer;outline:none}.dblite-ring-item path{fill:var(--ssp-panel);stroke:var(--ssp-accent);stroke-width:1}
+    .dblite-ring-item:hover path,.dblite-ring-item:focus-visible path{fill:var(--ssp-panel-2);stroke:var(--ssp-accent)}.dblite-ring-item:active path{fill:var(--ssp-input)}
+    .dblite-ring-item text{fill:var(--ssp-text);font:600 14px 'Segoe UI',system-ui,sans-serif;text-anchor:middle;pointer-events:none}.dblite-ring-item .dblite-ring-sub{font-size:10px;font-weight:400;fill:var(--ssp-text)}
+    .dblite-ring-close{position:absolute;padding:0;border:1px solid var(--ssp-line);border-radius:50%;background:var(--ssp-panel);color:var(--ssp-text);font:22px/1 system-ui;cursor:pointer}
     @keyframes dblite-ring-in{from{opacity:0;scale:.85}to{opacity:1;scale:1}}
     html.dblite-wheel-open :is(.dblite-fan,.dblite-classic-switch,#view){opacity:0!important;pointer-events:none!important}
     .dblite-token-drag{position:fixed;inset:0;z-index:2147483646;pointer-events:none}
-    .dblite-drop{position:absolute;box-sizing:border-box;border:2px solid var(--dbt-line);background:var(--dbt-panel);color:var(--dbt-text);font:bold 11px/1.2 system-ui;display:flex;align-items:center;justify-content:center;text-align:center;border-radius:5px;text-shadow:0 1px 3px #000;transition:background-color var(--dblite-motion-fast,140ms) ease-out,border-color var(--dblite-motion-fast,140ms) ease-out}
-    .dblite-selected{background:var(--dbt-input);border-color:var(--dbt-line);box-shadow:inset 0 0 0 1px var(--dbt-line)}
-    .dblite-ghost{position:absolute;left:0;top:0;will-change:transform;max-width:130px;background:var(--dbt-panel);color:var(--dbt-text);border:1px solid var(--dbt-line);border-radius:6px;padding:5px;font:12px/1.3 system-ui;box-shadow:0 8px 25px #0007}
+    .dblite-drop{position:absolute;box-sizing:border-box;border:2px solid var(--ssp-line);background:var(--ssp-panel);color:var(--ssp-text);font:bold 11px/1.2 system-ui;display:flex;align-items:center;justify-content:center;text-align:center;border-radius:5px;text-shadow:0 1px 3px #000;transition:background-color var(--dblite-motion-fast,140ms) ease-out,border-color var(--dblite-motion-fast,140ms) ease-out}
+    .dblite-selected{background:var(--ssp-input);border-color:var(--ssp-line);box-shadow:inset 0 0 0 1px var(--ssp-line)}
+    .dblite-ghost{position:absolute;left:0;top:0;will-change:transform;max-width:130px;background:var(--ssp-panel);color:var(--ssp-text);border:1px solid var(--ssp-line);border-radius:6px;padding:5px;font:12px/1.3 system-ui;box-shadow:0 8px 25px #0007}
     .dblite-ghost img{width:65px;display:block;margin-bottom:4px}.dblite-ghost span{display:block}
     .dblite-dragging,.dblite-dragging *{user-select:none!important;cursor:grabbing!important}
   `;
   document.head.appendChild(style);
   duelTools = createDuelTools();
   lagMonitor = createLagMonitor();
-  workbench = window.DBLiteWorkbench?.create({ config: () => config, canPlay, pendingSelection, allowedActions, menuEntries, menuCard, menuSource, duelTools,
-    ownCard, cardInfo, dragSource, same, includes, visible, measure, announce, clearPileHover, canDraw, drawOne,
+  workbench = window.DBLiteWorkbench?.create({ config: () => config, canPlay, pendingSelection, allowedActions, menuEntries, pileEntries, menuCard, menuSource, duelTools,
+    ownCard, cardInfo, dragSource, same, includes, visible, measure, announce, clearPileHover, canDraw, drawOne, flushLayout,
     occupied: () => !!pendingAttach || !!gesture?.active,
     suppressClicks: () => { suppressClickUntil = Date.now() + 350; } });
   window.addEventListener('dbetter-rebuild-begin', () => {
-    for (const observer of [floatingObserver, roomObserver, cardNameObserver, previewObserver, artworkPreviewObserver, profileObserver]) observer.disconnect();
-    nameResize?.disconnect();
+    for (const observer of [floatingObserver, roomObserver, previewObserver, artworkPreviewObserver, profileObserver]) observer.disconnect();
+    stopCardNames();
     if (layoutFrame !== null) cancelAnimationFrame(layoutFrame); layoutFrame = null;
     if (clampFrame !== null) cancelAnimationFrame(clampFrame); clampFrame = null;
     clearChance();
   });
   window.addEventListener('dbetter-rebuild-end', event => {
     floatingObserver.observe(document.body, {childList:true,subtree:true});
-    cardNameObserver.observe(document.body, {subtree:true,childList:true,characterData:true});
-    profileObserver.observe(document.body, {subtree:true,childList:true,characterData:true});
+    profileRoot = null; profileAvatars = [];
     roomObserved = null; previewObserved = null;
     observePreview();
-    observedNames.clear(); dirtyNames.clear();
     // A fresh load of the duel redoes the whole layout; recording past the furthest play only refreshes.
     if (event.detail?.mode !== 'record') { profilesDirty = true; layoutSignature = ''; }
     tick();
@@ -4059,6 +5283,11 @@
   // Moves along the rewind tape run no DuelingBook code: refresh once things settle, not on every step.
   let tapeTimer = 0;
   window.addEventListener('dbetter-tape', () => { clearTimeout(tapeTimer); tapeTimer = setTimeout(tick, 150); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      syncRps(); layoutRoomRows(false); stopCardNames();
+      profileObserver.disconnect(); profileRoot = null; profileAvatars = [];
+    } else tick();
+  });
   tick(); setInterval(tick, 1000);
-  setInterval(autoRps, 250);
 })();

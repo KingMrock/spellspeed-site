@@ -30,7 +30,7 @@
 <main class="wrap narrow prose">
   <!-- Keep in step with the privacy.html inside the extension package. -->
   <h1>Privacy policy</h1>
-  <p class="meta">Effective 16 October 2026 · Updated 29 October 2026 (login section added) · Extension and app version 0.9.0</p>
+  <p class="meta">Effective 16 October 2026 · Updated 2 December 2026 (replay notes, Export to Neuron and the app's background connection added) · Applies to all versions</p>
   <p>Spellspeed is an independent extension and Android app that adds interface controls and shortcuts to DuelingBook. It is not affiliated with DuelingBook.</p>
 
   <h2>Information used on your device</h2>
@@ -41,8 +41,16 @@
   <h2>Settings stored locally</h2>
   <p>Feature switches are saved in your browser's local extension storage. Viewer appearance and position are saved in DuelingBook's local storage. The selected viewer mode is saved in tab session storage. These preferences are not sent to the developer. Uninstalling removes extension storage; site preferences can be removed by clearing DuelingBook site data.</p>
 
+  <h2>Replay notes</h2>
+  <p>Replay notes and voice recordings are stored only in your browser's extension storage (in the app, in its own storage on your phone). Spellspeed never uploads them; they leave your device only in a link or file you share yourself. The microphone is used only while you record in the Spellspeed voice window. Anyone who has a notes file can listen to the voice notes in it.</p>
+
   <h2>Android app</h2>
   <p>The app shows DuelingBook in its own browser view, with Spellspeed included. Your DuelingBook login, cookies and site storage stay in the app on your phone and are removed when you uninstall it. Links to other sites open in your phone's default browser.</p>
+  <p>When you leave the app while it is connected to DuelingBook, it runs a foreground service with a &ldquo;Still connected&rdquo; notification (where Android allows notifications), so that Android does not close your DuelingBook connection while you are in another app for a moment. The service stops when you come back or the connection closes. It sends nothing to us. Browser extensions that you add yourself in the app's settings (<b>Extensions</b>) run inside DuelingBook with your account, as on a computer, and can reach their own sites; add only extensions you trust.</p>
+
+  <h2>Export to Neuron</h2>
+  <p>When you choose <b>Neuron (Konami)</b> in DuelingBook's Export Deck and press Continue, Spellspeed asks your permission for https://www.db.yugioh-card.com/ and opens Konami's Card Database in that tab. You sign in there yourself; Spellspeed never sees or stores your Konami login. It then adds one new deck to My Deck and fills in the deck's name and cards, and you press Save. The deck is kept in the tab's session storage only until then, and is sent only to Konami's page. Konami handles it under its own policies.</p>
+  <p>In the Android app, Konami's Card Database opens in a screen of its own instead; you sign in there, the app never sees your Konami password, and the deck goes only to that screen.</p>
 
   <h2>Actions and external links</h2>
   <p>Requested game actions use DuelingBook's existing connection and are visible according to that site's normal game behaviour. The Fifty Fifty? helper sends choices and short coordination messages through ordinary DuelingBook duel chat; they may appear in its duel log or replays. Spellspeed does not provide a separate messaging server.</p>
@@ -52,7 +60,7 @@
   <p>Spellspeed has no analytics, advertising, tracking service, developer-operated backend or data sales. It does not upload browsing history, card histories, account details or duel content to the developer or an analytics provider.</p>
 
   <h2>Permissions</h2>
-  <p>The storage permission saves your settings. Content scripts run only on https://duelingbook.com/ and https://www.duelingbook.com/ to provide Spellspeed's DuelingBook features. All executable code is included in the package.</p>
+  <p>The storage permission saves your settings. Content scripts run only on https://duelingbook.com/ and https://www.duelingbook.com/ to provide Spellspeed's DuelingBook features. The scripting permission and the optional access to https://www.db.yugioh-card.com/ are used only for Export to Neuron, in the tab you started it in. All executable code is included in the package.</p>
 
   <h2>This website</h2>
   <p>spellspeed.com sets no cookies and uses no analytics, and its fonts are served from this site. It is hosted on GitHub Pages, which may log visitors' IP addresses for security; see GitHub's privacy statement.</p>
