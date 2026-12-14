@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Private link</title>
+<style>body{display:grid;min-height:100svh;place-items:center;margin:0;background:#0b1413;color:#dfe9e8;font:17px/1.5 system-ui}p{margin:2rem;text-align:center}</style>
+</head><body>
+<p role="status">This page needs a complete private link.</p>
+<script>
+(async () => {
+  'use strict';
+  const fragment = location.hash;
+  const match = /^#join=(P1\.[a-f0-9]{32}\.offer\.[A-Za-z0-9_-]+)&k=([A-Za-z0-9_-]{43})$/.exec(fragment);
+  if (!match || match[1].length >= 65536 || window.top !== window) return;
+  const status = document.querySelector('[role=status]');
+  try {
+    const bytes = Uint8Array.from(atob(match[2].replace(/-/g, '+').replace(/_/g, '/') + '='), c => c.charCodeAt(0));
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    if (Array.from(hash, n => n.toString(16).padStart(2, '0')).join('') !== '6c440640bfc49858fee81d7da7da678904bb023bf17ec673fc729a3f2d20d5da') return;
+    status.textContent = 'Opening private table…';
+    const name = 'entry';
+    const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['decrypt']);
+    const response = await fetch('./' + name + '.bin', { credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' });
+    if (!response.ok) throw Error();
+    const data = new Uint8Array(await response.arrayBuffer());
+    const clear = await crypto.subtle.decrypt({
+      name: 'AES-GCM', iv: data.subarray(0, 12), additionalData: new TextEncoder().encode(name)
+    }, key, data.subarray(12));
+    const stream = new Blob([clear]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const page = await new Response(stream).text();
+    if (location.hash !== fragment) return;
+    if (name === 'table') history.replaceState(null, '', location.pathname + '#join=' + match[1]);
+    document.open();
+    document.write(page);
+    document.close();
+  } catch {
+    status.textContent = 'Could not open this link. Try the full link in an up-to-date browser or ask for a new invite.';
+  }
+})();
+</script>
+</body></html>
