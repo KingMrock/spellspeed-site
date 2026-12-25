@@ -30,11 +30,15 @@
 <main class="wrap narrow prose">
   <!-- Keep in step with the privacy.html inside the extension package. -->
   <h1>Privacy policy</h1>
-  <p class="meta">Effective 16 October 2026 · Updated 2 December 2026 (replay notes, Export to Neuron and the app's background connection added) · Applies to all versions</p>
-  <p>Spellspeed is an independent extension and Android app that adds interface controls and shortcuts to DuelingBook. It is not affiliated with DuelingBook.</p>
+  <p class="meta">Effective 16 October 2026 · Updated 25 December 2026 · Includes Spellspeed 0.9.6-beta</p>
+  <p>Spellspeed is an independent extension and Android app that adds interface controls and shortcuts to DuelingBook. It is not affiliated with DuelingBook or Konami.</p>
 
   <h2>Information used on your device</h2>
   <p>Spellspeed reads the active DuelingBook page, including card and duel state, player names and relevant duel-chat messages, to display its controls and perform the actions you request. This information is processed in the page and is not collected by the developer. Spellspeed does not read your cookies.</p>
+
+  <h2>Local deck analysis and card text</h2>
+  <p>Spellspeed uses two WebAssembly modules packaged with the extension and the app. One calculates opening-hand probabilities. The other reads card text to identify costs, targets and restrictions. Deck Stability suggests card roles and simulates hands against selected hand traps on your device. Any role changes you make are saved locally. These tools work offline with the card details you have and send no deck lists, card text or results to a server.</p>
+
   <h2>Your DuelingBook login</h2>
   <p>DuelingBook keeps your username and password in the page for its own reconnects. Spellspeed uses them in one place only: when DuelingBook reports that you are already logged in elsewhere and you press <b>Close it and connect</b>, Spellspeed sends DuelingBook's own Reconnect message, with that login, to DuelingBook's duel server, then connects as usual. It does this only when you press the button. The address must be a secure wss:// address on duelingbook.com; any other address gets nothing. Spellspeed never stores or logs the login, and never sends it anywhere else.</p>
 
@@ -42,7 +46,27 @@
   <p>Feature switches are saved in your browser's local extension storage. Viewer appearance and position are saved in DuelingBook's local storage. The selected viewer mode is saved in tab session storage. These preferences are not sent to the developer. Uninstalling removes extension storage; site preferences can be removed by clearing DuelingBook site data.</p>
 
   <h2>Replay notes</h2>
-  <p>Replay notes and voice recordings are stored only in your browser's extension storage (in the app, in its own storage on your phone). Spellspeed never uploads them; they leave your device only in a link or file you share yourself. The microphone is used only while you record in the Spellspeed voice window. Anyone who has a notes file can listen to the voice notes in it.</p>
+  <p>Replay notes and imported audio clips are stored only in your browser's extension storage or the app's local storage on your phone. Spellspeed never uploads them; they leave your device only in a link or file you share yourself. Voice clips in imported or shared notes files play locally in your browser; Spellspeed does not access your microphone. Anyone who has a notes file can listen to the audio notes in it.</p>
+
+  <h2>Practice decks and replays</h2>
+  <p>By default, Spellspeed saves local snapshots of your saved decks as your DuelingBook deck builder loads them so you can open them in Offline Practice. It keeps deck names, card lists and details, deck IDs, update times and a hashed account ID in this browser profile. Anyone using the same profile can open these decks. File imports and locally created Practice decks stay on this device.</p>
+  <p>In the DuelingBook deck builder, open <b>Deck history</b> and choose <b>Turn off</b> to stop saving snapshots. Turning it off keeps existing snapshots. Choose <b>Delete offline copies</b> to remove them. Remove separately saved decks and replays in the Practice library.</p>
+  <p>A saved Practice replay stays in this browser unless you export it. The replay file includes your hand, Deck, Extra Deck and face-down cards at each recorded step, along with the public side of any opponent's table. The built-in Simple computer opponent runs locally in your browser. Anyone with an exported replay file can see your hidden cards; to share only public actions, export the text timeline.</p>
+
+  <h2>Optional local rules helper</h2>
+  <p>Solo Mode and the simple computer opponent run locally. If you separately install a local rules helper on your own computer and explicitly pair a local link folder, Practice and that local helper exchange temporary duel-state files inside the folder you chose (Main and Extra Deck passcodes, seat, difficulty, move choices and visible duel state). Use a private folder outside cloud sync. On Android, the optional local network relay is off by default. If you configure a helper on your private network, the app sends game requests to that helper and receives the resulting game state. Spellspeed sends none of this information to the developer.</p>
+
+  <h2>Card catalog (Offline Deck Builder)</h2>
+  <p>Public releases of Spellspeed do not bundle a card text database. You can open, edit and play your own decks completely offline without syncing a catalog, or import your own JSON catalog file from disk with no network requests. If you explicitly click to download the public card catalog (~3.5 MB) in the offline Deck Builder, Spellspeed requests the public card list once from YGOPRODeck (db.ygoprodeck.com) and stores it locally in your browser's IndexedDB. YGOPRODeck receives your IP address; requests send no cookies, referrer or deck data. Remove the cached catalog anytime from <b>Card catalog</b> or by clearing extension data.</p>
+
+  <h2>Card pictures</h2>
+  <p>No Konami card artwork is bundled in Spellspeed. You can use Practice and the offline Deck Builder with drawn card frames, or link a local folder of your own image files (read directly on your device with no network requests). If you explicitly opt in to download pictures and grant permission for images.ygoprodeck.com, Spellspeed requests small card pictures by numeric passcode for cards in your decks or cards you view. A separate switch, off by default, lets it request missing pictures for visible opposing cards during computer games and replays; you can turn that off in <b>Card pictures</b>.</p>
+  <p>When you opt in to downloads, YGOPRODeck receives your IP address and each requested card's numeric passcode. Requests send no cookies, referrer or deck name. Downloaded pictures stay in this browser until you remove them with <b>Delete all pictures</b> or clear extension data.</p>
+
+  <h2>Private tables</h2>
+  <p>Invite and answer codes can contain your network addresses. Share them only with your friend. Opening a spellspeed.com join link loads the page from that site. The code follows the # in the link, so the page can read it but the browser omits it from the page request. On supported browsers, the join page can pass the invite to Spellspeed to open Practice. You can also paste the code yourself. Opening an invite does not connect you automatically.</p>
+  <p>When you make an invite or answer, <b>Connect across the internet</b> is on by default. Your browser asks Cloudflare's STUN server (stun.cloudflare.com) for your public IP address. Cloudflare sees that address and receives no game data. Uncheck the box before pairing to skip that request for local play.</p>
+  <p>The default route is direct WebRTC. If you enter temporary TURN credentials in Connection options, your browser can send encrypted table traffic through that provider. It sees network addresses and traffic volume. Spellspeed does not store the credentials or include them in invitations. Your friend sees face-up cards, counts, Life Points, phase and public actions. Cards in your hand, Deck and Extra Deck and face-down cards stay hidden.</p>
 
   <h2>Android app</h2>
   <p>The app shows DuelingBook in its own browser view, with Spellspeed included. Your DuelingBook login, cookies and site storage stay in the app on your phone and are removed when you uninstall it. Links to other sites open in your phone's default browser.</p>
@@ -60,7 +84,7 @@
   <p>Spellspeed has no analytics, advertising, tracking service, developer-operated backend or data sales. It does not upload browsing history, card histories, account details or duel content to the developer or an analytics provider.</p>
 
   <h2>Permissions</h2>
-  <p>The storage permission saves your settings. Content scripts run only on https://duelingbook.com/ and https://www.duelingbook.com/ to provide Spellspeed's DuelingBook features. The scripting permission and the optional access to https://www.db.yugioh-card.com/ are used only for Export to Neuron, in the tab you started it in. All executable code is included in the package.</p>
+  <p>The storage permission saves your settings and offline deck snapshots. Content scripts run only on https://duelingbook.com/ and https://www.duelingbook.com/ to provide Spellspeed's DuelingBook features. The scripting permission and optional access to https://www.db.yugioh-card.com/ are used only for Export to Neuron, in the tab you started it in. Optional access to images.ygoprodeck.com is used only for Practice card pictures when you opt in. On Chrome, spellspeed.com can pass a private-table invitation to the extension. All executable code for these features is included in the package.</p>
 
   <h2>This website</h2>
   <p>spellspeed.com sets no cookies and uses no analytics, and its fonts are served from this site. It is hosted on GitHub Pages, which may log visitors' IP addresses for security; see GitHub's privacy statement.</p>
