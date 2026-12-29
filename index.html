@@ -76,15 +76,11 @@
   <section id="watch" class="band">
     <div class="wrap">
       <div class="section-head">
-        <h2>See it in a minute</h2>
-        <p>Every feature in 74 seconds. The sound is off; turn it on for the music.</p>
+        <h2>See Spellspeed in action</h2>
+        <p>Follow a chain, check your opening odds and watch a 3D Summon in 72 seconds.</p>
+        <p><a class="btn btn-primary" href="https://youtu.be/Kyir8hSKBVc">Watch trailer on YouTube</a></p>
+        <p class="note"><a href="assets/video/spellspeed-overview-720p.mp4">Earlier overview of Spellspeed 0.9.2</a> (MP4, 5.7 MB)</p>
       </div>
-      <figure class="shot film">
-        <video data-autoplay muted loop playsinline controls preload="none" width="1280" height="720" poster="assets/video/overview-poster.webp" aria-label="Spellspeed in one minute: drag and drop, card fans, shortcut keys, Find a card, replays, card search, Summon Lab, Access, Starters, Ideas, Solo test hands, opening odds and siding patterns">
-          <source src="assets/video/spellspeed-overview-720p.mp4" type="video/mp4">
-        </video>
-        <figcaption>Spellspeed 0.9.2 in one minute. <a href="assets/video/spellspeed-overview-720p.mp4">Open the video</a> (MP4, 5.7 MB)</figcaption>
-      </figure>
 
       <div class="watch-more">
         <!-- Long tour: when the YouTube video is public, add href="https://www.youtube.com/watch?v=..." to the <a> below. Without href it shows "On YouTube soon". -->
@@ -282,20 +278,5 @@
     </div>
   </div>
 </footer>
-<script>
-// The overview plays (muted) only while it is on screen; it is not loaded before that. Not with reduced motion or Save-Data.
-(() => {
-  const v = document.querySelector('video[data-autoplay]');
-  if (!v || !('IntersectionObserver' in window)) return;
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches || (navigator.connection && navigator.connection.saveData)) return;
-  let mine = true, ours = false;
-  v.addEventListener('pause', () => { if (ours) ours = false; else if (!v.ended) mine = false; });
-  new IntersectionObserver(([e]) => {
-    if (!mine) return;
-    if (e.isIntersecting && e.intersectionRatio >= .5) v.play().catch(() => {});
-    else if (!v.paused) { ours = true; v.pause(); }
-  }, { threshold: [0, .5] }).observe(v);
-})();
-</script>
 </body>
 </html>
